@@ -486,6 +486,7 @@
       data.collections=[];
       window.aeonLoadingFeedOptions=()=>this.loadingFeeds();
       window.aeonLoadingFeedPicks=id=>this.loadingFeedPicks(id);
+      window.aeonLoadingCoverAccent=(image,id)=>prepareCoverAccent(image,id,true);
       this.pins = [];
       this.saved = new Set();
       this.recents = [];
@@ -1665,7 +1666,7 @@
     mountRuntime() {
       window.addEventListener('aeon-preview-loading-complete',event=>{
         if(typeof event.detail?.finish!=='function')return;
-        event.preventDefault();this.revealStartup(event.detail.finish);
+        event.preventDefault();this.revealStartup(event.detail.finish,event.detail.coverAccent);
       });
       this.runtimeFrame = el('iframe', 'original-detail-frame runtime-frame');
       this.runtimeFrame.title = 'Aeon library';
@@ -1728,16 +1729,19 @@
         this.updateRuntime();
       };
     }
-    revealStartup(finish) {
+    revealStartup(finish,coverAccent) {
       if(this.startupExit)return;
       const frame=this.runtimeFrame,wasInert=this.phone.inert;
       const doc=frame.contentDocument,overlay=doc?.querySelector('body>.app-library-loading-overlay');
       // A restored details route can dismiss its loader before this callback.
       // Never substitute the runtime app for a missing loading overlay.
       if(!overlay){finish();return;}
-      this.phone.classList.remove('runtime-starting');this.phone.classList.add('runtime-revealing');this.phone.inert=true;
+      if(coverAccent&&localStorage.getItem('aeon-fixed-cover-theme')!=='1'){
+        doc.defaultView.aeonLatestCoverTheme=coverAccent;
+        this.syncAppAccent(doc);
+      }
+      this.phone.classList.add('runtime-revealing');this.phone.inert=true;
       const revealRuntime=this.route.type==='title';
-      for(const [img,load] of coverLoads)if(load.near&&load.state==='waiting'&&img.closest('.phone')===this.phone)load.start();
       const clock={start:null,completeAt:540};
       const motion=this.startupExit=animateOwned(revealRuntime?overlay:frame,[
         {transform:'translate3d(0,0,0) scale(1)',offset:0,easing:'ease-out'},
@@ -1746,8 +1750,9 @@
       ],{duration:540,fill:'both'},clock);
       clock.onComplete=()=>{
         finish();
-        this.phone.classList.remove('runtime-revealing');this.phone.inert=wasInert;
+        this.phone.classList.remove('runtime-starting','runtime-revealing');this.phone.inert=wasInert;
         this.startupExit=null;motion.cancel();
+        for(const [img,load] of coverLoads)if(load.near&&load.state==='waiting'&&img.closest('.phone')===this.phone)load.start();
       };
     }
     deferMotionWork(key,callback) {
@@ -3223,6 +3228,8 @@
       const captionShade=el('span','cover-viewer-caption-shade');
       captionShade.hidden=true;
       art.insertBefore(captionShade,edge);
+      const setCaptionArtwork=src=>captionShade.style.setProperty('--caption-artwork','url('+JSON.stringify(src)+')');
+      setCaptionArtwork(source.currentSrc);
       const titlePreference='aeon-cover-viewer-include-title';
       const includeTitleByDefault=Boolean(title)&&localStorage.getItem(titlePreference)==='true';
       caption.hidden=true;
@@ -3271,7 +3278,7 @@
       const exportFrame={width:bounds.width,height:frameHeight,cover:{...end,top:end.top-frameTop}};
       const measure=el('canvas').getContext('2d');
       const family=getComputedStyle(layer).fontFamily;
-      const baseFontSize=Math.min(24,bounds.width*.055);
+      const baseFontSize=Math.min(12,bounds.width*.0275);
       let fontSize=baseFontSize, lines=[], font='', overCover=false;
       if(title&&measure){
         const captionTitle=title.trim().replace(/\s+/g,' ');
@@ -3305,19 +3312,32 @@
       const titledWidth=titledHeight*ratio;
       const titledTop=(frameHeight-titledHeight-labelHeight-gap)/2;
       const labelTop=overCover?exportFrame.cover.top+height-labelHeight-Math.max(14,width*.055):titledTop+titledHeight+gap;
+      const shadeBounds=overCover?{
+        width:Math.min(width-12,Math.max(...lines.map(line=>measure.measureText(line).width))+28),
+        height:labelHeight+16,
+        top:labelTop-8,
+      }:null;
       const titledFrame={...exportFrame,
         cover:overCover?exportFrame.cover:{left:(bounds.width-titledWidth)/2,top:titledTop,width:titledWidth,height:titledHeight,borderRadius:end.borderRadius*titledWidth/width},
-        caption:{lines,font,lineHeight,top:labelTop,overCover}
+        caption:{lines,font,lineHeight,top:labelTop,overCover,shadeBounds}
       };
-      if(overCover){
-        captionShade.style.height=height-(labelTop-exportFrame.cover.top)+20+'px';
+      if(shadeBounds){
+        Object.assign(captionShade.style,{
+          width:shadeBounds.width+'px',
+          height:shadeBounds.height+'px',
+          top:shadeBounds.top-exportFrame.cover.top+'px',
+        });
+        captionShade.style.setProperty('--caption-art-width',width+'px');
+        captionShade.style.setProperty('--caption-art-height',height+'px');
+        captionShade.style.setProperty('--caption-art-left',(shadeBounds.width-width)/2+'px');
+        captionShade.style.setProperty('--caption-art-top',exportFrame.cover.top-shadeBounds.top+'px');
       }
       caption.textContent=lines.join('\n');
       Object.assign(caption.style,{top:frameTop+labelTop+'px',font,lineHeight:lineHeight+'px'});
       const geometry=rect=>({left:rect.left+'px',top:rect.top+'px',width:rect.width+'px',height:rect.height+'px',borderRadius:typeof rect.borderRadius==='string'?rect.borderRadius:rect.borderRadius+'px'});
       const openingBox=includeTitleByDefault?{...titledFrame.cover,top:frameTop+titledFrame.cover.top}:end;
       Object.assign(art.style,geometry(openingBox));
-      const viewer=this.coverViewer={source,layer,art,edge,save,caption,hidden:[],geometry,animations:[],exportFrame,titledFrame,includeTitle:includeTitleByDefault};
+      const viewer=this.coverViewer={source,layer,art,edge,save,caption,captionShade,hidden:[],geometry,animations:[],exportFrame,titledFrame,includeTitle:includeTitleByDefault};
       hideMotionElement(viewer,source.closest('.detail-cover-shell')||source);
       save.hidden=false;
       const allowPreviewSave=()=>{
@@ -3334,6 +3354,10 @@
       }
       if(originalCandidates.length){
         viewer.abort=new AbortController();
+        viewer.originalTimer=setTimeout(()=>{
+          viewer.abort.abort();
+          if(this.coverViewer===viewer&&!viewer.closing)allowPreviewSave();
+        },10000);
         void (async()=>{
           let displayFallback=null;
           const retryDelays=[0,500,1200,2500,4000];
@@ -3358,9 +3382,9 @@
                   objectURL=URL.createObjectURL(file);
                   const high=new Image();high.src=objectURL;await high.decode();
                   if(high.naturalWidth<650||high.naturalHeight<900)break;
-                  if(this.coverViewer!==viewer||viewer.closing){URL.revokeObjectURL(objectURL);return;}
+                  if(viewer.abort.signal.aborted||this.coverViewer!==viewer||viewer.closing)return;
                   viewer.originalURL=objectURL;objectURL=null;
-                  high.alt='';high.draggable=false;picture.replaceWith(high);
+                  high.alt='';high.draggable=false;picture.replaceWith(high);setCaptionArtwork(high.src);
                   status.hidden=true;save.disabled=false;
                   return;
                 }catch{
@@ -3370,17 +3394,22 @@
                 }
               }
             }
+            if(viewer.abort.signal.aborted)return;
+            const high=new Image();
+            const stopDecode=()=>high.removeAttribute('src');
+            viewer.abort.signal.addEventListener('abort',stopDecode,{once:true});
             try{
-              const high=new Image();high.crossOrigin='anonymous';high.decoding='async';high.src=originalURL.href;await high.decode();
+              high.crossOrigin='anonymous';high.decoding='async';high.src=originalURL.href;await high.decode();
               if(high.naturalWidth>=650&&high.naturalHeight>=900&&!displayFallback)displayFallback=high;
             }catch{}
+            finally{viewer.abort.signal.removeEventListener('abort',stopDecode);}
           }
-          if(this.coverViewer!==viewer||viewer.closing)return;
+          if(viewer.abort.signal.aborted||this.coverViewer!==viewer||viewer.closing)return;
           if(displayFallback){
-            displayFallback.alt='';displayFallback.draggable=false;picture.replaceWith(displayFallback);
+            displayFallback.alt='';displayFallback.draggable=false;picture.replaceWith(displayFallback);setCaptionArtwork(displayFallback.src);
             status.hidden=true;save.disabled=false;
           }else allowPreviewSave();
-        })();
+        })().finally(()=>clearTimeout(viewer.originalTimer));
       }
       this.runtimeFrame.inert=true;this.header.inert=true;this.nav.inert=true;
       const motion=animateOwned(art,[geometry(box),geometry(openingBox)],{duration:720,easing:DETAIL_EASING,fill:'both'});
@@ -3423,13 +3452,25 @@
         context.save();
         context.clip();
         context.drawImage(coverImage,left+(coverWidth-imageWidth)/2,top+(coverHeight-imageHeight)/2,imageWidth,imageHeight);
-        if(caption?.overCover){
-          const shadeTop=caption.top-20;
-          const shade=context.createLinearGradient(0,shadeTop,0,top+coverHeight);
-          shade.addColorStop(0,'#05070c00');
-          shade.addColorStop(1,'#05070ce6');
-          context.fillStyle=shade;
-          context.fillRect(left,shadeTop,coverWidth,top+coverHeight-shadeTop);
+        if(caption?.shadeBounds){
+          const {width:shadeWidth,height:shadeHeight,top:shadeTop}=caption.shadeBounds;
+          const shadeLeft=(width-shadeWidth)/2;
+          const glass=getComputedStyle(viewer.captionShade);
+          const tint=getComputedStyle(viewer.captionShade,'::after').backgroundColor;
+          context.save();
+          context.beginPath();
+          context.roundRect(shadeLeft,shadeTop,shadeWidth,shadeHeight,12);
+          context.clip();
+          context.filter=`blur(${24*scale}px) saturate(.92)`;
+          const backdropScale=1.12;
+          context.drawImage(coverImage,left+(coverWidth-imageWidth*backdropScale)/2,top+(coverHeight-imageHeight*backdropScale)/2,imageWidth*backdropScale,imageHeight*backdropScale);
+          context.filter='none';
+          context.fillStyle=tint;
+          context.fillRect(shadeLeft,shadeTop,shadeWidth,shadeHeight);
+          context.strokeStyle=glass.borderTopColor;
+          context.lineWidth=parseFloat(glass.borderTopWidth)*2;
+          context.stroke();
+          context.restore();
         }
         context.restore();
         context.beginPath();
@@ -3442,6 +3483,10 @@
           context.textAlign='center';
           context.textBaseline='middle';
           context.fillStyle=getComputedStyle(viewer.caption).color;
+          if(caption.overCover){
+            context.shadowColor='#03050bf5';
+            context.shadowBlur=4*scale;
+          }
           caption.lines.forEach((line,index)=>context.fillText(line,width/2,caption.top+(index+.5)*caption.lineHeight));
         }
       };
@@ -3494,6 +3539,7 @@
     }
     closeCoverViewer() {
       const viewer=this.coverViewer;if(!viewer||viewer.closing)return;viewer.closing=true;
+      clearTimeout(viewer.originalTimer);
       viewer.caption.hidden=true;
       viewer.abort?.abort();
       const {source,layer,art,geometry}=viewer;
