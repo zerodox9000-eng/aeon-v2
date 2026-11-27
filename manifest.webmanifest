@@ -1,0 +1,1 @@
+{"id":"/aeon-v2/","name":"Aeon V2 Preview","short_name":"Aeon V2","start_url":"/aeon-v2/","scope":"/aeon-v2/","display":"standalone","background_color":"#08090d","theme_color":"#111518","icons":[{"src":"./runtime/pwa-192.png","sizes":"192x192","type":"image/png"},{"src":"./runtime/pwa-512.png","sizes":"512x512","type":"image/png"}]}
