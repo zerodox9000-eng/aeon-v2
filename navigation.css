@@ -864,8 +864,8 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline-color:var(
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--feed-cover-accent,transparent) 68%,#fff 32%);
   opacity:.88;
 }
-.local-feed-results .title-grid {row-gap:8px;}
-.local-feed-results .title-grid > .cover-card > .book-title {
+.local-feed-results .title-grid, .live-zone-grid {row-gap:8px;}
+:is(.local-feed-results .title-grid,.live-zone-grid,.live-zone-history-ghosts) > .cover-card > .book-title {
   margin:3px 0 0;
   line-height:1.18;
   height:2.36em;
