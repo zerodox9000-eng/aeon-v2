@@ -890,7 +890,7 @@
       const cards=grids.flatMap(grid=>[...grid.querySelectorAll('.cover-card')]);
       const datePoses=live?new Map([...this.body.querySelectorAll('.updates-day-label')].map(node=>[node,{rect:node.getBoundingClientRect(),fontSize:getComputedStyle(node).fontSize}])):new Map();
       const indicatorPoses=new Map([...this.body.querySelectorAll('.columns-indicator')].map(node=>[node,getComputedStyle(node).transform]));
-      const measure=card=>({card:card.getBoundingClientRect(),poster:card.querySelector('.poster')?.getBoundingClientRect(),title:card.querySelector('.book-title')?.getBoundingClientRect(),overlays:new Map([...card.querySelectorAll('.reading-details,.insight-details,.activity-cover-external')].map(node=>[node,{...node.getBoundingClientRect().toJSON(),radius:getComputedStyle(node).borderRadius,icon:node.querySelector('svg')?.getBoundingClientRect().width}])),fonts:new Map([...card.querySelectorAll('.rank,.metric-label,.metric strong,.insight-count,.insight-stat-label,.insight-previous,.reading-chapter,.reading-readers,.reading-reader-count,.reading-reader-label,.self-activity-label,.self-activity-value,.self-activity-time,.activity-grid-reader,.live-zone-history-line,.live-zone-chapter,.live-zone-readers')].map(node=>[node,getComputedStyle(node).fontSize]))});
+      const measure=card=>live?{card:card.getBoundingClientRect()}:({card:card.getBoundingClientRect(),poster:card.querySelector('.poster')?.getBoundingClientRect(),title:card.querySelector('.book-title')?.getBoundingClientRect(),overlays:new Map([...card.querySelectorAll('.reading-details,.insight-details,.activity-cover-external')].map(node=>[node,{...node.getBoundingClientRect().toJSON(),radius:getComputedStyle(node).borderRadius,icon:node.querySelector('svg')?.getBoundingClientRect().width}])),fonts:new Map([...card.querySelectorAll('.rank,.metric-label,.metric strong,.insight-count,.insight-stat-label,.insight-previous,.reading-chapter,.reading-readers,.reading-reader-count,.reading-reader-label,.self-activity-label,.self-activity-value,.self-activity-time,.activity-grid-reader,.live-zone-history-line,.live-zone-chapter,.live-zone-readers')].map(node=>[node,getComputedStyle(node).fontSize]))});
       // Read the current painted poses before cancelling a rapid previous tap.
       const before=new Map(cards.map(card=>[card,measure(card)]));
       if(live)this.cancelLiveZoneSort();
@@ -924,19 +924,27 @@
         const selected=choice.getAttribute('aria-label')===columns+' columns';
         choice.classList.toggle('is-active',selected);choice.setAttribute('aria-pressed',String(selected));
       });
-      const motion=this.columnMotion={clock:primedMotionClock(),animations:[],heights:cards.map(card=>[card,card.style.height]),restoreAnchor};
+      const motion=this.columnMotion={clock:primedMotionClock(),animations:[],heights:live?[]:cards.map(card=>[card,card.style.height]),restoreAnchor};
       for(const [indicator,from] of indicatorPoses){const to=`translateX(${columns===3?48:0}px)`;indicator.style.transform=to;motion.animations.push(animateOwned(indicator,[{transform:from},{transform:to}],{duration:320,easing:DETAIL_EASING,fill:'both'},motion.clock));}
-      for(const card of cards)card.style.height=after.get(card).card.height+'px';
+      if(!live)for(const card of cards)card.style.height=after.get(card).card.height+'px';
       const animate=(element,first,last)=>motion.animations.push(animateOwned(element,[first,last],{duration:320,easing:DETAIL_EASING,fill:'both'},motion.clock));
       for(const [node,from] of datePoses){
         const to=node.getBoundingClientRect(),y=from.rect.top-to.top,toSize=getComputedStyle(node).fontSize;
         if((y||from.fontSize!==toSize)&&Math.max(from.rect.bottom,to.bottom)>=bounds.top-100&&Math.min(from.rect.top,to.top)<=bounds.bottom+100){
-          animate(node,{transform:'translateY('+y+'px)',fontSize:from.fontSize},{transform:'translateY(0)',fontSize:toSize});
+          const scale=parseFloat(from.fontSize)/parseFloat(toSize);
+          animate(node,{transform:`translateY(${y}px) scale(${scale})`,transformOrigin:'top left'},{transform:'none',transformOrigin:'top left'});
         }
       }
       for(const card of cards){
         const from=before.get(card),to=after.get(card),x=from.card.left-to.card.left,y=from.card.top-to.card.top;
         if(Math.max(from.card.bottom,to.card.bottom)<bounds.top-100 || Math.min(from.card.top,to.card.top)>bounds.bottom+100)continue;
+        if(live){
+          if(to.card.width&&to.card.height){
+            const sx=from.card.width/to.card.width,sy=from.card.height/to.card.height;
+            animate(card,{transform:`translate3d(${x}px,${y}px,0) scale(${sx},${sy})`,transformOrigin:'top left'},{transform:'none',transformOrigin:'top left'});
+          }
+          continue;
+        }
         animate(card,{transform:`translate3d(${x}px,${y}px,0)`,width:from.card.width+'px'},{transform:'translate3d(0,0,0)',width:to.card.width+'px'});
         if(from.poster)animate(card.querySelector('.poster'),{width:from.poster.width+'px',height:from.poster.height+'px'},{width:to.poster.width+'px',height:to.poster.height+'px'});
         if(from.title)animate(card.querySelector('.book-title'),{width:from.title.width+'px'},{width:to.title.width+'px'});
@@ -1729,7 +1737,7 @@
         const style = doc.createElement('style');
         style.textContent = '.bottom-nav{display:none!important}.detail-page{padding-bottom:calc(94px + env(safe-area-inset-bottom))!important}';
         doc.head.append(style);
-        const previewStyles=doc.createElement('link');previewStyles.rel='stylesheet';previewStyles.href='../runtime-preview.css';doc.head.append(previewStyles);
+        const previewStyles=doc.createElement('link');previewStyles.rel='stylesheet';previewStyles.href='../runtime-preview.css?v=82';doc.head.append(previewStyles);
         doc.addEventListener('click', event => {
           const releaseYear=event.target.closest('[data-detail-fact="Year"] strong');
           if(releaseYear){this.toggleReleaseDate(releaseYear);return;}
@@ -2096,7 +2104,10 @@
       const frame = this.runtimeFrame;
       const doc = frame.contentDocument;
       if (!doc) return;
-      if(this.route.type==='settings')this.installSettingsAndLearn(doc);
+      if(this.route.type==='settings'){
+        this.installSettingsAndLearn(doc);
+        this.installLiveZoneSettings(doc);
+      }
       this.syncDetailInsights(doc);
       this.syncDetailArtwork(doc);
       this.syncDetailToolbar(doc);
@@ -2208,7 +2219,7 @@
         tab.dataset.updateKind=key;tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(key===kind));tabs.append(tab);
       }
       const results=el('div','updates-results');results.setAttribute('role','tabpanel');
-      this.body.append(tabs,el('div','tool-line',[el('span','small','Cover layout'),this.columnsControl()]),results);this.renderUpdateResults(results,kind);
+      this.body.append(tabs,results);this.renderUpdateResults(results,kind);
     }
     renderUpdateResults(panel,kind) {
       const events=(data.updates[kind]||[]).filter(event=>titles[event.id]&&(!this.englishOnly||this.officialTitleIds.has(event.id)))
@@ -2226,7 +2237,7 @@
           const event=events[shown],period=updateDateLabel(event.date);
           let grid=groupsByDate.get(period);
           if(!grid){
-            grid=el('div','title-grid updates-grid');grid.style.setProperty('--columns',this.feedColumns);
+            grid=el('div','title-grid updates-grid');grid.style.setProperty('--columns',2);
             panel.append(el('section','updates-day',[el('h4','updates-day-label',period),grid]));
             groupsByDate.set(period,grid);
           }
@@ -3618,7 +3629,19 @@
       const shade=animateOwned(layer,[{backgroundColor:background},{backgroundColor:'#05070c00'}],{duration:620,easing:DETAIL_EASING,fill:'both'});
       viewer.animations=[motion,shade];motion.onfinish=finish;
     }
+    renderBottomNav() {
+      this.nav.replaceChildren();
+      [['home', 'Home', 'House'], ['explore', 'Explore', 'Compass'], ['updates', 'Updates', 'Bell'], ['live-zone', 'Live Zone', 'Activity'], ['library', 'Library', 'Library']].forEach(([route, label, symbol]) => {
+        if (route==='live-zone' && !this.liveZoneState().enabled) return;
+        const active = (['customize','layout-add','layout-edit'].includes(this.route.type)&&route===(this.route.customPage||'home')) || route === this.route.type || (route === 'home' && this.route.type==='reading') || (route === 'explore' && ['hub', 'family', 'feed', 'directory'].includes(this.route.type));
+        this.nav.append(button(label, () => { if (this.route.type !== route) this.go({ type: route }); }, active ? 'on' : '', symbol));
+      });
+    }
     render(animate = true) {
+      if (this.route.type==='live-zone' && !this.liveZoneState().enabled) {
+        this.stack[this.stack.length-1]={type:'home',query:'',y:0,rails:{},limit:60};
+        this.historyKey=navigationKey();
+      }
       this.scrollMotion?.cancel();
       this.finishNavigationTransition();
       this.pageAnimation?.cancel();
@@ -3636,11 +3659,7 @@
       this.phone.style.setProperty('--runtime-top',this.header.offsetHeight+'px');
       this.appSettingsButton.classList.toggle('is-active',['settings','learn'].includes(this.route.type));
       this.appSettingsButton.setAttribute('aria-pressed',String(['settings','learn'].includes(this.route.type)));
-      this.nav.replaceChildren();
-      [['home', 'Home', 'House'], ['explore', 'Explore', 'Compass'], ['updates', 'Updates', 'Bell'], ['live-zone', 'Live Zone', 'Activity'], ['library', 'Library', 'Library']].forEach(([route, label, symbol]) => {
-        const active = (['customize','layout-add','layout-edit'].includes(this.route.type)&&route===(this.route.customPage||'home')) || route === this.route.type || (route === 'home' && this.route.type==='reading') || (route === 'explore' && ['hub', 'family', 'feed', 'directory'].includes(this.route.type));
-        this.nav.append(button(label, () => { if (this.route.type !== route) this.go({ type: route }); }, active ? 'on' : '', symbol));
-      });
+      this.renderBottomNav();
       this.renderBody(false);
       this.writeHistory();
       if (animate) this.motion();

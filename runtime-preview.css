@@ -397,3 +397,26 @@ html.aeon-runtime-theme .detail-cover-shell:not([data-aeon-motion-hidden]):has(.
 }
 
 .detail-cover[data-cover-below-standard] {visibility:hidden;pointer-events:none;}
+
+
+.aeon-live-zone-account-form { display: grid; gap: 8px; margin-top: 8px; }
+.aeon-live-zone-account-form[hidden] { display: none; }
+.aeon-live-zone-account-form label { display: grid; }
+.aeon-live-zone-account-form input { box-sizing: border-box; width: 100%; min-height: 44px; padding: 8px 11px; background: #ffffff09; color: inherit; border: 1px solid var(--settings-edge); border-radius: 11px; font: inherit; }
+.aeon-live-zone-account-form .button { justify-self: start; }
+.aeon-live-zone-account-form .tiny { margin: 0; }
+.aeon-live-zone-account-form .tiny:empty { display: none; }
+
+.aeon-live-zone-experimental {
+  display: inline-block;
+  margin-inline-start: 8px;
+  padding: 2px 6px;
+  border: 1px solid var(--settings-edge);
+  border-radius: 6px;
+  background: #ffffff09;
+  color: #a7a9b6;
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: normal;
+  vertical-align: middle;
+}

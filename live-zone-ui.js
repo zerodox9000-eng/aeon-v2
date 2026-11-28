@@ -23,7 +23,8 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
     month:'short',day:'numeric',hour:'numeric',minute:'2-digit'
   }) : '';
 
-  const tabs = [['list','Reading now'],['history','You'],['catchup','Catch up']];
+  const tabs = [['list','Reading now'],['history','You']];
+  const youTabs = [['history','Activity'],['catchup','Catch up']];
 
   Object.assign(Preview.prototype,{
     liveZoneState() {
@@ -31,6 +32,8 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         let settings;
         try { settings = JSON.parse(localStorage.getItem(storageKey)); } catch {}
         this.liveZone = {
+          enabled:settings?.enabled === true,
+          name:typeof settings?.name === 'string' ? settings.name : null,
           id:api.validId(settings?.id) ? settings.id : null,
           view:'history',
           columns:settings?.columns === 3 ? 3 : 2,
@@ -54,8 +57,94 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       return this.liveZone;
     },
     saveLiveZone() {
-      const {id,columns} = this.liveZoneState();
-      try { localStorage.setItem(storageKey,JSON.stringify({id,columns})); } catch {}
+      const {enabled,id,name,columns} = this.liveZoneState();
+      try { localStorage.setItem(storageKey,JSON.stringify({enabled,id,name,columns})); } catch {}
+    },
+    installLiveZoneSettings(doc) {
+      const session = [...doc.querySelectorAll('.settings-page .settings-section > .section-title')]
+        .find(title=>title.textContent.trim()==='Session')?.parentElement;
+      if (!session || doc.querySelector('.aeon-live-zone-settings')) return;
+      const state = this.liveZoneState();
+      const toggle = button('',null,'switch');
+      toggle.append(el('span','switch-thumb'));
+      toggle.setAttribute('role','switch');
+      toggle.setAttribute('aria-label','Enable Live Zone');
+      const row = el('div','setting-row',[el('strong','','Enable Live Zone'),toggle]);
+      const input = el('input');
+      input.type = 'text';
+      input.name = 'anilist-account';
+      input.autocomplete = 'off';
+      input.autocapitalize = 'none';
+      input.spellcheck = false;
+      input.required = true;
+      input.value = state.name ?? state.id ?? '';
+      const save = button('Save account',null,'button');
+      const feedback = el('p','tiny muted');
+      feedback.setAttribute('role','status');
+      const form = el('div','aeon-live-zone-account-form',[
+        el('label','setting-stack',[el('strong','','AniList username or user ID'),input]),save,feedback
+      ]);
+      const sync = ()=>{
+        toggle.setAttribute('aria-checked',String(state.enabled));
+        toggle.classList.toggle('on',state.enabled);
+        form.hidden = !state.enabled;
+      };
+      toggle.onclick = ()=>{
+        state.enabled = !state.enabled;
+        this.saveLiveZone();
+        this.renderBottomNav();
+        this.liveZoneUpdateCovers();
+        sync();
+      };
+      const saveAccount = async ()=>{
+        const account = input.value.trim();
+        if (!account || (/^\d+$/.test(account) && !api.validId(Number(account)))) {
+          feedback.textContent = 'Enter an AniList username or a valid user ID.';
+          return;
+        }
+        await state.ready;
+        if (state.busy) {
+          feedback.textContent = 'Wait for the current Live Zone request to finish.';
+          return;
+        }
+        state.busy = true;
+        save.disabled = true;
+        input.disabled = true;
+        feedback.textContent = 'Looking up AniList account...';
+        try {
+          const user = await window.AeonActivityApi.findUser(account,{liveZone:true});
+          if (user.id !== state.id) {
+            Object.assign(state,{history:null,catchup:null,droppedIds:null});
+            for (const view of ['history','catchup']) {
+              delete state.updated[view];
+              delete state.statuses[view];
+            }
+          }
+          Object.assign(state,{id:user.id,name:user.name});
+          this.saveLiveZone();
+          this.redrawLiveZone();
+          input.value = user.name;
+          feedback.textContent = 'Saved '+user.name+'.';
+          await this.saveLiveZoneResults();
+        } catch (error) {
+          feedback.textContent = error.message || 'Could not save the AniList account.';
+        } finally {
+          state.busy = false;
+          input.disabled = false;
+          save.disabled = false;
+          if (this.route.type === 'live-zone') this.updateLiveZoneControls();
+        }
+      };
+      save.onclick = saveAccount;
+      input.onkeydown = event=>{
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        void saveAccount();
+      };
+      sync();
+      session.after(el('section','settings-section aeon-live-zone-settings',[
+        el('h2','section-title',['Live Zone',el('span','aeon-live-zone-experimental','Experimental')]),row,form
+      ]));
     },
     saveLiveZoneResults() {
       const {id,trending,history,catchup,droppedIds,updated} = this.liveZoneState();
@@ -167,11 +256,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
 
       if (range) {
         if (range.length > 7) badge.classList.add('live-zone-history-overlay-compact');
+        const unit = el('span','live-zone-history-unit',personal?.unit || 'Ch.');
+        const value = el('strong','live-zone-history-range',range);
         const line = el('span','live-zone-history-line',[
-          action,
-          el('span','live-zone-history-prefix','Ch.'),
-          el('strong','live-zone-history-range',range)
+          action,...(personal?.unit ? [value,unit] : [unit,value])
         ]);
+        if (personal?.unit) line.classList.add('with-trailing-unit');
         badge.append(line);
       } else if (personal) {
         badge.append(el('strong','live-zone-chapter',personal.label));
@@ -186,7 +276,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       this.activityTitles();
       const local = this.activityByLocal.get(id);
       const mediaId = Number(local?.source?.anilist?.id);
-      const summary = local && this.liveZoneSummaryFor(state?.trending,{media:{id:mediaId},local});
+      const summary = state?.enabled && local && this.liveZoneSummaryFor(state.trending,{media:{id:mediaId},local});
       this.liveZoneBadge(poster,summary);
     },
     liveZoneUpdateCovers() {
@@ -197,7 +287,9 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
     },
     scheduleLiveZoneExpiry() {
       clearTimeout(this.liveZoneExpiryTimer);
-      const state = this.liveZone, localByMedia = this.activityTitles();
+      const state = this.liveZone;
+      if (!state?.enabled) return;
+      const localByMedia = this.activityTitles();
       let expiry = Infinity;
       for (const snapshot of [state.trending,state.catchup]) {
         if (!snapshot) continue;
@@ -212,12 +304,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         this.updateVisibleLiveZoneCommunity(state.view);
       },Math.max(1,expiry*1000-Date.now()));
     },
-    async refreshLiveZone(view = this.liveZoneState().view, connectAccount = null, moreHistory = false) {
+    async refreshLiveZone(view = this.liveZoneState().view, moreHistory = false) {
       const state = this.liveZoneState();
       await state.ready;
-      if (state.busy) return;
+      if (!state.enabled || state.busy) return;
       if (moreHistory && !api.hasMoreHistory(state.history)) return;
-      const account = connectAccount ?? state.id;
+      const account = state.id;
       if (view === 'list' ? !this.liveZoneListRows().length : !account) return;
       const statusKey = view;
       state.busy = true;
@@ -235,20 +327,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       }
       let hasUpdatedSnapshot = false;
       try {
-        if (connectAccount !== null || view === 'history') {
-          const result = await api.history(account,moreHistory ? state.history : null);
-          const id = result.user.id;
-          if (id !== state.id) {
-            state.catchup = null;
-            state.droppedIds = null;
-            for (const key of ['catchup']) {
-              delete state.statuses[key];
-              delete state.updated[key];
-            }
-          }
-          Object.assign(state,{id,history:result,pendingAccount:null});
-          this.saveLiveZone();
-        }
+        if (view === 'history') state.history = await api.history(account,moreHistory ? state.history : null);
         if (view === 'list' || view === 'catchup') {
           if (view === 'catchup') {
             if (!state.history || (state.history.visibleCount == null && state.history.rows.length < api.RECENT_HISTORY_LIMIT && api.hasMoreHistory(state.history))) {
@@ -348,7 +427,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
     updateLiveZoneCard(card,row,summary,view) {
       let personal = view === 'history' && row.activity ? this.ownActivityLabel(row.activity) : null;
       const unread = view === 'catchup' ? row.unread : null;
-      if (unread !== null) personal = {label:unread ? '+'+unread : 'Caught up'};
+      if (unread !== null) personal = unread ? {label:'Unread',range:'+'+unread,unit:'ch.'} : {label:'Caught up'};
       const community = view === 'list' ? summary : null;
       const key = JSON.stringify([view,community?.chapter,community?.readers,personal?.label,personal?.range]);
       if (key === card.liveZoneBadgeKey) return;
@@ -394,15 +473,15 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         for (const label of labels) label.style.removeProperty('font-size');
         const text = document.createRange();
         const fits = labels.map(label=>{
-          const [action,...details] = label.children;
-          const [prefix,range] = details.map(part=>{
-            text.selectNodeContents(part);
+          const action = label.querySelector('.live-zone-history-action');
+          const [unit,range] = ['.live-zone-history-unit','.live-zone-history-range'].map(selector=>{
+            text.selectNodeContents(label.querySelector(selector));
             return text.getBoundingClientRect().width;
           });
           const dot = action.querySelector('.live-zone-dot');
           const dotRoom = dot ? dot.offsetWidth+4 : 0;
           // Reserve space on both sides without shifting the centered text.
-          const required = Math.max(action.getBoundingClientRect().width+2*dotRoom,range+2*(prefix+3));
+          const required = Math.max(action.getBoundingClientRect().width+2*dotRoom,range+2*(unit+3));
           const available = label.clientWidth;
           return required > available && available > 1
             ? parseFloat(getComputedStyle(label).fontSize)*(available-1)/required
@@ -417,13 +496,16 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       this.liveZoneFitObserver.observe(results);
       measure();
     },
-    animateLiveZoneResults() {
-      const results = this.body.querySelector('.updates-results,.live-zone-grid,.live-zone-empty');
-      if (!results) return;
-      const animation = animateOwned(results,[
-        {opacity:.8,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}
-      ],{duration:190,easing:DETAIL_EASING});
-      animation.onfinish = ()=>animation.cancel();
+    animateLiveZoneTab(tabBar, direction) {
+      const clock = {start:null};
+      for (let panel = tabBar.nextElementSibling; panel; panel = panel.nextElementSibling) {
+        if (panel.hidden) continue;
+        const animation = animateOwned(panel,[
+          {opacity:.45,transform:'translateX('+(direction*16)+'px)'},
+          {opacity:1,transform:'translateX(0)'}
+        ],{duration:260,easing:DETAIL_EASING,fill:'both'},clock);
+        animation.onfinish = ()=>animation.cancel();
+      }
     },
     cancelLiveZoneSort() {
       for (const animation of this.liveZoneSortAnimations || []) animation.cancel();
@@ -453,7 +535,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         ? (state.busy ? 'Waiting for confirmed reading activity\u2026'
           : state.trending ? 'No titles reached five readers on the same chapter in the last 24 hours.'
           : 'Tap Refresh to check what people are reading.')
-        : !state.id ? 'Add an AniList username or ID in You.'
+        : !state.id ? 'Save an AniList account in Settings to check unread chapters.'
           : state.busy ? 'Checking for unread chapters\u2026'
           : state.catchup ? 'No recent titles have a confirmed chapter to compare.'
           : 'Tap Refresh to check for unread chapters.';
@@ -521,47 +603,25 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       refresh.dataset.liveControl = ready ? 'ready' : 'unavailable';
       this.heading('Live Zone',refresh);
 
-      const inYou = view === 'history';
-      const switchView = (next,control)=>{
+      const inYou = view !== 'list';
+      const switchView = (next,direction,selector)=>{
         if (next === view) return;
         state.view = next;
         this.route.y = 0;
         this.renderBody();
-        this.animateLiveZoneResults();
-        this.body.querySelector(control+' .active')?.focus({preventScroll:true});
+        const tabBar = this.body.querySelector(selector);
+        this.animateLiveZoneTab(tabBar,direction);
+        tabBar.querySelector('.active')?.focus({preventScroll:true});
       };
-      const tabsRow = this.liveZoneChoices('Live Zone sections',tabs,view,id=>switchView(id,'.live-zone-tabs'));
+      const tabsRow = this.liveZoneChoices('Live Zone sections',tabs,inYou?'history':'list',next=>
+        { if (next==='list' || !inYou) switchView(next,next==='list' ? -1 : 1,'.live-zone-tabs'); });
       tabsRow.classList.add('live-zone-tabs');
       this.body.append(tabsRow);
-
-      if (view === 'history' || (!state.id && view !== 'list')) {
-        const input = el('input');
-        input.type = 'text';
-        input.inputMode = 'text';
-        input.name = 'anilist-account';
-        input.autocomplete = 'off';
-        input.autocapitalize = 'none';
-        input.spellcheck = false;
-        input.required = true;
-        input.value = state.pendingAccount ?? state.history?.user.name ?? state.id ?? '';
-        input.dataset.liveControl = 'ready';
-        const submit = button('View activity',null,'small-btn');
-        submit.type = 'submit';
-        submit.dataset.liveControl = 'ready';
-        const form = el('form','live-zone-form',[el('label','',['AniList username or user ID',input]),submit]);
-        form.onsubmit = event=>{
-          event.preventDefault();
-          const value = input.value.trim();
-          const account = /^\d+$/.test(value) ? Number(value) : value;
-          if (!value || (typeof account === 'number' && !api.validId(account))) {
-            status.textContent = 'Enter an AniList username or a valid user ID.';
-            return;
-          }
-          state.pendingAccount = account;
-          state.view = 'history';
-          void this.refreshLiveZone('history',account);
-        };
-        this.body.append(form);
+      if (inYou) {
+        const modes = this.liveZoneChoices('You sections',youTabs,view,next=>
+          switchView(next,next==='history' ? -1 : 1,'.live-zone-you-tabs'));
+        modes.classList.add('live-zone-you-tabs');
+        this.body.append(modes);
       }
 
       const toolbar = el('div','tool-line live-zone-toolbar');
@@ -572,15 +632,15 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       } else if (view === 'catchup') {
         toolbar.append(el('span','small','Most unread first'));
       }
-      if (inYou && state.history?.user) {
-        const name = state.history.user.name;
+      if (view === 'history' && (state.history?.user || state.name)) {
+        const name = state.history?.user.name || state.name;
         const account = el('a','small-btn live-zone-account',[el('span','',name),icon('ExternalLink')]);
         account.setAttribute('aria-label',name+' on AniList');
         account.href = 'https://anilist.co/user/'+encodeURIComponent(name)+'/';
         account.target = '_blank';
         account.rel = 'noopener noreferrer';
         toolbar.append(account);
-      } else if (inYou) {
+      } else if (view === 'history') {
         toolbar.append(el('span','small','Reading activity'));
       }
       toolbar.append(this.columnsControl(state.columns));
@@ -600,13 +660,13 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         const grid = this.liveZoneGrid(ranked,view,state.columns);
         this.body.append(hint,grid);
         this.updateLiveZoneCommunityHint(view,ranked.length);
-        if (view === 'list') this.fitLiveZoneHistory(grid);
+        this.fitLiveZoneHistory(grid);
         return;
       }
 
       const rows = this.liveZoneHistoryRows();
       if (!rows.length) {
-        const message = state.history ? 'No public manga reading updates.' : 'Enter an AniList username or ID to view public reading activity.';
+        const message = state.history ? 'No public manga reading updates.' : state.id ? 'Tap Refresh to load reading activity.' : 'Save an AniList account in Settings to view reading activity.';
         this.body.append(el('p','summary live-zone-empty',message));
         return;
       }
@@ -615,7 +675,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       this.body.append(history);
       this.fitLiveZoneHistory(history);
       if (api.hasMoreHistory(state.history)) {
-        const more = button('Show more activity',()=>void this.refreshLiveZone('history',null,true),'more show-more-button','ChevronDown');
+        const more = button('Show more activity',()=>void this.refreshLiveZone('history',true),'more show-more-button','ChevronDown');
         more.dataset.liveControl = 'ready';
         more.style.overflowAnchor = 'none';
         this.body.append(more);
