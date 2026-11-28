@@ -364,10 +364,11 @@
       if(!entry.isIntersecting)continue;
       const img=entry.target;
       accentObserver.unobserve(img);
-      const poster=img.closest('.local-feed-results .poster');
+      const poster=img.closest(':is(.local-feed-results,.updates-grid) .poster');
+      if(!poster)continue;
       const source=img.currentSrc;
       void prepareCoverAccent(img,img.dataset.accentTitleId).then(color=>{
-        if(color&&poster?.contains(img)&&img.currentSrc===source){
+        if(color&&poster.contains(img)&&img.currentSrc===source){
           poster.style.setProperty('--feed-cover-accent',color);
         }
       });
@@ -834,7 +835,9 @@
       control.setAttribute('aria-label','Feed settings');control.title='Feed settings';return control;
     }
     openFeedSettings(id) {
-      const source=this.pendingLayoutFeed?.id===id?this.pendingLayoutFeed.definition:this.feedOverrides[id] || window.AEON_NAV_RULES.feeds[id] || this.runtime?.feeds.find(feed=>feed.id===id);
+      const savedFeed=this.runtime?.feeds.find(feed=>feed.id===id);
+      const source=this.pendingLayoutFeed?.id===id?this.pendingLayoutFeed.definition:
+        savedFeed?.kind==='custom'?savedFeed:this.feedOverrides[id] || window.AEON_NAV_RULES.feeds[id] || savedFeed;
       if(!source || !this.runtime?.openFeedSettings)return;
       this.finishNavigationTransition();this.scrollMotion?.cancel();this.capture();
       const definition=structuredClone(source),metadata=feeds[id] || data.collections.find(list=>list.id===id);

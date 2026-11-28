@@ -191,7 +191,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   function addWindowPaging(viewport, pageCount, move) {
     if(pageCount<2)return;
     const controls=el('div','window-page-controls');
-    for(const [direction,label] of [[-1,'Previous options'],[1,'Next options']]){
+    for(const [direction,label] of [[-1,'Previous option'],[1,'Next option']]){
       const control=button('',()=>move(direction),direction<0?'window-page-previous':'','ChevronDown');
       control.setAttribute('aria-label',label);
       controls.append(control);
@@ -955,11 +955,11 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         }
         warmNextRound();
       };
-      const showPosition=(position,animate)=>{
+      const showPosition=(position,animate,manual=false)=>{
         if(!cycle.length||pageMotion)return;
         const entry=cycle[position%width];
         changeRound(Math.floor(position/width),pageFor(entry)===page);
-        select(entry,animate);
+        select(entry,animate,manual);
       };
       const schedule=(retry=false)=>{
         clearTimeout(timer);
@@ -978,7 +978,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       const pageCount=Math.ceil(entries.length/pageSize);
       addWindowPaging(viewport,pageCount,direction=>{
         if(pageMotion)return;
-        select(entries[((page+direction+pageCount)%pageCount)*pageSize],true,true);
+        showPosition((shownPosition()+direction+positions)%positions,true,true);
         schedule();
       });
       if(initial)select(initial,false);
@@ -1149,7 +1149,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       const pageCount=Math.ceil(pool.length/size);
       addWindowPaging(viewport,pageCount,direction=>{
         if(pageMotion)return;
-        show(((shownPage+direction+pageCount)%pageCount)*size,true);
+        show((index+direction+pool.length)%pool.length,true);
         schedule();
       });
       warmNeighborhood();

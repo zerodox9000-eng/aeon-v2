@@ -854,7 +854,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline-color:var(
 .cover-spotlight-stage [data-spotlight-slot="0"] .poster::after,
 .shared-window-feature > .cover-card:not(.is-leaving,.is-cover-ahead,.is-awaiting-cover) .poster::after,
 .feed-showcase-slide:not(.is-leaving,.is-cover-ahead) .poster::after {opacity:.88;}
-.local-feed-results .cover-card .poster:has(img[data-cover-paint="ready"])::after {
+:is(.local-feed-results,.updates-grid) .cover-card .poster:has(img[data-cover-paint="ready"])::after {
   content:"";
   position:absolute;
   z-index:1;
