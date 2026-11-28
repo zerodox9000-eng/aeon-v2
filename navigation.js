@@ -468,8 +468,7 @@
     constructor(index, title, description, start) {
       this.index = index;
       this.stack = [{ ...start, query: '', y: 0, rails: {}, limit: 60 }];
-      this.feedColumns = 2;
-      try{this.feedColumnChoices=JSON.parse(localStorage.getItem('aeon-preview-feed-columns')||'{}');}catch{this.feedColumnChoices={};}
+      this.feedColumns = localStorage.getItem('aeon-cover-columns')==='3'?3:2;
       this.seedDiscoveryLayout();
       try{this.feedOverrides=JSON.parse(localStorage.getItem('aeon-preview-feed-overrides')||'{}');}catch{this.feedOverrides={};}
       for(const [id,source] of Object.entries(window.AEON_NAV_RULES.feeds))if(id.startsWith('release-')&&!this.feedOverrides[id]){
@@ -863,9 +862,6 @@
         if(list)Object.assign(list,{name:definition.name,ids:result.items.map(title=>title.id),showRank:definition.view.visible.rank});
         this.collectionVersion++;
       }
-      if([2,3].includes(definition.view.gridColumns))this.feedColumns=definition.view.gridColumns;
-      this.feedColumnChoices[definition.id]=this.feedColumns;
-      localStorage.setItem('aeon-preview-feed-columns',JSON.stringify(this.feedColumnChoices));
       this.finishLayoutFeedCreation(definition);
       this.refreshLoadingFeed();
       for(const cached of this.pages.values())cached.signature=null;
@@ -874,14 +870,14 @@
       void navigationModelCache({key:navigationModelKey(this.runtime,rules),titles,ids:Object.fromEntries(Object.entries(feeds).map(([id,feed])=>[id,feed.ids])),date:data.date,updates:data.updates});
     }
     changeColumns(columns) {
-      const grid=this.body.querySelector('.title-grid');
       if(this.feedColumns===columns)return;
-      const cards=grid?[...grid.querySelectorAll('.cover-card')]:[];
+      const grids=this.body.querySelectorAll('.title-grid');
+      const cards=[...this.body.querySelectorAll('.title-grid .cover-card')];
       const indicatorPoses=new Map([...this.body.querySelectorAll('.columns-indicator')].map(node=>[node,getComputedStyle(node).transform]));
       const measure=card=>({card:card.getBoundingClientRect(),poster:card.querySelector('.poster')?.getBoundingClientRect(),title:card.querySelector('.book-title')?.getBoundingClientRect(),overlays:new Map([...card.querySelectorAll('.reading-details,.insight-details,.activity-cover-external')].map(node=>[node,{...node.getBoundingClientRect().toJSON(),radius:getComputedStyle(node).borderRadius,icon:node.querySelector('svg')?.getBoundingClientRect().width}])),fonts:new Map([...card.querySelectorAll('.rank,.metric-label,.metric strong,.insight-count,.insight-stat-label,.insight-previous,.reading-chapter,.reading-readers,.reading-reader-count,.reading-reader-label,.self-activity-label,.self-activity-value,.self-activity-time,.activity-grid-reader')].map(node=>[node,getComputedStyle(node).fontSize]))});
       // Read the current painted poses before cancelling a rapid previous tap.
       const before=new Map(cards.map(card=>[card,measure(card)]));
-      const arrivalContainer=grid?.closest('.reading-content,.activity-results');if(arrivalContainer)this.finishReadingArrival(arrivalContainer);
+      const arrivalContainer=grids[0]?.closest('.reading-content,.activity-results');if(arrivalContainer)this.finishReadingArrival(arrivalContainer);
       if(this.columnMotion){
         this.columnMotion.clock.onComplete=null;
         for(const animation of this.columnMotion.animations)animation.cancel();
@@ -889,9 +885,9 @@
       }
       const bounds=this.body.getBoundingClientRect();
       const anchor=cards.find(card=>before.get(card).card.top>=bounds.top) || cards.find(card=>before.get(card).card.bottom>bounds.top);
-      this.feedColumns=columns;grid?.style.setProperty('--columns',columns);
-      this.feedColumnChoices[this.route.feed||this.route.collection||(this.route.type==='reading'?'home-reading':null)||(this.isActivityInsights()?'activity-insights':this.route.activityView==='favourites'?('activity-favourites:'+this.activityUser()?.id):'activity-stream')]=columns;
-      localStorage.setItem('aeon-preview-feed-columns',JSON.stringify(this.feedColumnChoices));
+      this.feedColumns=columns;
+      localStorage.setItem('aeon-cover-columns',String(columns));
+      for(const grid of grids)grid.style.setProperty('--columns',columns);
       if(anchor)this.body.scrollTop+=anchor.getBoundingClientRect().top-before.get(anchor).card.top;
       const after=new Map(cards.map(card=>[card,measure(card)]));
       this.body.querySelectorAll('.columns-choice').forEach(choice=>{
@@ -1433,7 +1429,7 @@
           this.updateReadingViews();this.capture();this.writeHistory();const content=this.body.querySelector('.reading-content');this.readingMotion?.cancel();this.readingMotion=animateOwned(content,[{opacity:0,transform:'translateX(16px)'},{opacity:1,transform:'translateX(0)'}],{duration:240,easing:DETAIL_EASING});
         },(this.route.readingBand||'')===item.id?'active':'');choice.dataset.band=item.id;choice.setAttribute('aria-pressed',String((this.route.readingBand||'')===item.id));options.append(choice);
       }
-      picker.append(options);this.body.append(picker);this.feedColumns=this.feedColumnChoices['home-reading']||2;
+      picker.append(options);this.body.append(picker);
       const search=el('label','reading-local-search'),input=el('input');input.type='search';input.placeholder='Search loaded titles';input.setAttribute('aria-label','Search Reading now');input.value=this.route.readingQuery||'';
       const clear=button('',()=>{input.value='';change();input.focus({preventScroll:true});},'reading-search-clear','X');clear.setAttribute('aria-label','Clear Reading now search');clear.hidden=!input.value;
       const change=()=>{
@@ -1529,7 +1525,7 @@
       container.readingCards ||=new Map();
       const present=new Map([...container.readingCards,...[...list.querySelectorAll('.cover-card')].map(card=>[Number(card.dataset.titleId),card])]);
       const cardFor=row=>{const card=this.readingCard(row,present.get(row.local.id));container.readingCards.set(row.local.id,card);return card;};
-      if(full){list.className='reading-items title-grid reading-grid';list.style.setProperty('--columns',this.feedColumnChoices['home-reading']||2);const cards=rows.slice(0,Math.max(60,this.route.limit||60)).map(cardFor);list.replaceChildren(...cards);list.querySelectorAll('img').forEach(observeCover);container.querySelector('.reading-more')?.remove();this.appendMoreButton(container,list,rows.length,index=>cardFor(rows[index]))?.classList.add('reading-more');}
+      if(full){list.className='reading-items title-grid reading-grid';list.style.setProperty('--columns',this.feedColumns);const cards=rows.slice(0,Math.max(60,this.route.limit||60)).map(cardFor);list.replaceChildren(...cards);list.querySelectorAll('img').forEach(observeCover);container.querySelector('.reading-more')?.remove();this.appendMoreButton(container,list,rows.length,index=>cardFor(rows[index]))?.classList.add('reading-more');}
       else{list.className='reading-items rail';list.dataset.rail='home-reading';const pages=[];for(let offset=0;offset<Math.min(rows.length,10);offset+=2){const page=el('div','rail-page');page.style.setProperty('--columns',2);for(const row of rows.slice(offset,offset+2))page.append(this.readingCard(row,present.get(row.local.id)));pages.push(page);}const scroll=list.scrollLeft;list.replaceChildren(...pages);list.scrollLeft=scroll;}
       const status=container.querySelector('.reading-status');if(status){for(const spinner of status.querySelectorAll('.activity-spinner'))for(const animation of spinner.getAnimations())animation.cancel();status.remove();}
       const counter=this.body.querySelector('.reading-result-count');if(counter)counter.textContent=rows.length+' titles';
@@ -1615,8 +1611,6 @@
     }
     feedResults(container) {
       const feed=feeds[this.route.feed];
-      const columns=this.feedColumnChoices[feed.id]||this.feedOverrides[feed.id]?.view.gridColumns;
-      if([2,3].includes(columns))this.feedColumns=columns;
       container.replaceChildren();
       container.append(el('header','feed-page-heading',el('h3','',pretty(feed.name))));
       if(feed.description)container.append(el('p','summary feed-page-description',feed.description));
@@ -1657,8 +1651,8 @@
       });
       collectionMatches.forEach(list => {const row=button(list.name+' · Collection',()=>this.go({type:'collection',collection:list.id}),'directory-row');row.dataset.resultKey='collection:'+list.id;results.append(row);});
       if (matches.length) {
-        results.append(el('div', 'dir-title eyeline', 'Titles'));
-        const grid = el('div', 'title-grid'); grid.style.setProperty('--columns', 2);
+        results.append(el('div','tool-line',[el('div','dir-title eyeline','Titles'),this.columnsControl()]));
+        const grid = el('div', 'title-grid'); grid.style.setProperty('--columns', this.feedColumns);
         matches.forEach(title => {let card=this.searchCards.get(title.id);if(!card){card=this.card(title.id);this.searchCards.set(title.id,card);}card.classList.toggle('selected',Boolean(this.selection?.ids.has(title.id)));grid.append(card);});
         for(const [id,card] of this.searchCards)if(this.searchCards.size>120&&!card.isConnected)this.searchCards.delete(id);
         results.append(grid);
@@ -2170,7 +2164,7 @@
         tab.dataset.updateKind=key;tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(key===kind));tabs.append(tab);
       }
       const results=el('div','updates-results');results.setAttribute('role','tabpanel');
-      this.body.append(tabs,results);this.renderUpdateResults(results,kind);
+      this.body.append(tabs,el('div','tool-line',[el('span','small','Cover layout'),this.columnsControl()]),results);this.renderUpdateResults(results,kind);
     }
     renderUpdateResults(panel,kind) {
       const events=(data.updates[kind]||[]).filter(event=>titles[event.id]&&(!this.englishOnly||this.officialTitleIds.has(event.id)))
@@ -2188,7 +2182,7 @@
           const event=events[shown],period=updateDateLabel(event.date);
           let grid=groupsByDate.get(period);
           if(!grid){
-            grid=el('div','title-grid updates-grid');grid.style.setProperty('--columns',2);
+            grid=el('div','title-grid updates-grid');grid.style.setProperty('--columns',this.feedColumns);
             panel.append(el('section','updates-day',[el('h4','updates-day-label',period),grid]));
             groupsByDate.set(period,grid);
           }
@@ -2457,7 +2451,6 @@
       const period=this.activityInsightPeriod(),sort=this.route.activitySort||'activity';
       const tabs=el('div','activity-profile-tabs insight-periods');tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Activity period');
       for(const [key,label] of [['now','Active now'],['day','Daily change'],['week','Weekly change']]){const tab=button(label,()=>this.changeActivityInsightView({activityPeriod:key}),period===key?'active':'');tab.dataset.period=key;tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(period===key));tabs.append(tab);}content.append(tabs);
-      this.feedColumns=this.feedColumnChoices['activity-insights']||2;
       const sorting=el('div','insight-sorts');sorting.setAttribute('aria-label','Rank activity by');
       for(const [key,label] of [['activity','Activity'],['delta','Increase'],['growth','Growth %']]){const tab=button(label,()=>this.changeActivityInsightView({activitySort:key}),(period==='now'?key==='activity':sort===key)?'active':'');tab.dataset.sort=key;tab.disabled=period==='now'&&key!=='activity';tab.setAttribute('aria-pressed',String(period==='now'?key==='activity':sort===key));sorting.append(tab);}content.append(el('div','insight-tools',[sorting,this.columnsControl()]));
       const view=el('div','activity-view-content'),results=el('section','activity-results insight-results');results.setAttribute('aria-label','Title activity ranking');view.append(results);content.append(view);this.activityInsightResults(results);
@@ -2518,7 +2511,6 @@
     }
     activityFavouriteResults(container) {
       const feed=this.currentActivityFeed(),byId=this.activityTitles();
-      this.feedColumns=this.feedColumnChoices['activity-favourites:'+this.activityUser().id]||2;
       if(!container.querySelector('.columns-control'))container.append(el('div','tool-line activity-favourites-tools',[el('span','small','Manhwa'),this.columnsControl()]));
       let grid=container.querySelector('.activity-favourites-grid');if(!grid){grid=el('div','title-grid activity-favourites-grid');container.append(grid);}
       grid.style.setProperty('--columns',this.feedColumns);
@@ -2573,7 +2565,6 @@
       const sampled=feed.items.filter(item=>{const local=byId.get(item.media.id);return local&&this.runtime?.isActivityVisible?.(local)&&(this.runtime.settings.searchAdultTags||(item.media.isAdult===false&&['safe','suggestive'].includes(local.content_rating)))&&(!this.englishOnly||this.officialTitleIds.has(local.id));}).sort((a,b)=>b.createdAt-a.createdAt||b.id-a.id);
       container.classList.toggle('reader-discovery-results',Boolean(this.route.activityTitle&&!this.activityUser()));this.activityChapterSummary(container,sampled);
       const discovery=Boolean(this.route.activityTitle&&!this.activityUser()),seenReaders=new Set(),entries=discovery?sampled.filter(item=>{const id=item.user?.id;if(!Number.isSafeInteger(id)||id<=0||seenReaders.has(id))return false;seenReaders.add(id);return true;}):sampled;
-      this.feedColumns=this.feedColumnChoices['activity-stream']||2;
       if(!container.querySelector('.activity-stream-tools'))container.append(el('div','tool-line activity-stream-tools',[el('span','small activity-stream-count'),this.columnsControl()]));
       const counter=container.querySelector('.activity-stream-count');counter.textContent=entries.length+(discovery?' readers':' activities');counter.title=discovery?'Most recent action per reader from '+sampled.length+' loaded activities':'';
       const list=container.querySelector('.activity-list')||el('div','activity-list title-grid activity-cover-grid reading-items');list.classList.toggle('title-action-grid',Boolean(this.route.activityTitle));list.style.setProperty('--columns',this.feedColumns);
@@ -2624,7 +2615,7 @@
     }
     pageSignature(route=this.route) {
       
-      return JSON.stringify([this.layoutVersion,route.customPage,route.layoutId,route.feedQuery,route.type, route.query, route.feed, route.family, route.hub, route.collection, route.kind, route.limit, ['feed','collection'].includes(route.type) ? this.feedColumns : null, this.pins, this.englishOnly, ['home','reading'].includes(route.type)?[this.activitySelf?.id,this.activityUsers.get(this.activitySelf?.id+':all')?.version,this.runtime?.settings.searchRelationshipTags,this.runtime?.settings.searchAdultTags,this.sharedReadingSnapshot?.savedAt,this.sharedReadingSnapshot?.version,route.readingBand,route.readingQuery,this.feedColumnChoices['home-reading']]:null, route.type==='activity'?[route.activitySource,route.activityPeriod,route.activitySort,route.activitySearchOnly,route.activitySection,route.activityFollowingKind,route.activityFollowingQuery,route.activityView,route.activityEditSelf,route.activityManage,this.activitySelf?.id,this.activityFollowVersion,this.feedColumnChoices['activity-favourites:'+this.activityUser()?.id],this.feedColumnChoices['activity-insights'],this.feedColumnChoices['activity-stream'],route.activityUser?.id,route.activityTitle?.mediaId,this.currentActivityFeed().version,this.runtime?.settings.searchRelationshipTags,this.runtime?.settings.searchAdultTags]:0, ['library','collection','reorder'].includes(route.type) ? this.collectionVersion : 0]);
+      return JSON.stringify([this.layoutVersion,route.customPage,route.layoutId,route.feedQuery,route.type, route.query, route.feed, route.family, route.hub, route.collection, route.kind, route.limit, this.feedColumns, this.pins, this.englishOnly, ['home','reading'].includes(route.type)?[this.activitySelf?.id,this.activityUsers.get(this.activitySelf?.id+':all')?.version,this.runtime?.settings.searchRelationshipTags,this.runtime?.settings.searchAdultTags,this.sharedReadingSnapshot?.savedAt,this.sharedReadingSnapshot?.version,route.readingBand,route.readingQuery]:null, route.type==='activity'?[route.activitySource,route.activityPeriod,route.activitySort,route.activitySearchOnly,route.activitySection,route.activityFollowingKind,route.activityFollowingQuery,route.activityView,route.activityEditSelf,route.activityManage,this.activitySelf?.id,this.activityFollowVersion,route.activityUser?.id,route.activityTitle?.mediaId,this.currentActivityFeed().version,this.runtime?.settings.searchRelationshipTags,this.runtime?.settings.searchAdultTags]:0, ['library','collection','reorder'].includes(route.type) ? this.collectionVersion : 0]);
     }
     updateTitleActivityAtmosphere() {
       if(this.route.type==='title')return;
@@ -2645,15 +2636,8 @@
       this.phone.classList.toggle('show-runtime-page',runtimePage);
       this.runtimeFrame?.contentDocument?.documentElement.classList.toggle('aeon-app-settings-preview',runtimePage||Boolean(this.navigationTransition?.fromSettings));
       route.limit=Math.max(60,route.limit||60);
-      if(['feed','collection'].includes(route.type)){
-        const id=route.feed||route.collection,columns=this.feedColumnChoices[id]||this.feedOverrides[id]?.view.gridColumns;
-        if([2,3].includes(columns))this.feedColumns=columns;
-      }
       this.phone.classList.toggle('show-detail', route.type === 'title' && !route.query);
       if(route.type!=='title')this.phone.classList.remove('runtime-modal');
-      if(route.type==='reading')this.feedColumns=this.feedColumnChoices['home-reading']||2;
-      if(this.isActivityInsights())this.feedColumns=this.feedColumnChoices['activity-insights']||2;
-      else if(route.type==='activity'&&route.activityView!=='favourites')this.feedColumns=this.feedColumnChoices['activity-stream']||2;
       const signature = this.pageSignature();
       const hadPreviousPage=this.pages.size>0;
       const layoutType=!route.query&&['home','explore','library'].includes(route.type)?route.type:null;
