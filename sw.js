@@ -1,4 +1,4 @@
-const CACHE = 'aeon-v2-shell-5d92b4351de8';
+const CACHE = 'aeon-v2-shell-f905adcf1fe4';
 const shell = ["./","./index.html","./app-icon.png","./runtime-preview.css","./v2-storage.js","./manifest.webmanifest","./register-v2.js","./navigation.css","./catalogue.js","./feed-rules.js","./verified-covers.js","./english-cover-defaults.js","./english-covers.js","./cover-loader.js","./cover-palette.js","./icons.js","./aeon-local-config.js","./activity.js","./activity-insights.js","./reading.js","./custom-layouts.js","./detail-insights.js","./listing-cover-status.js","./navigation.js"].map(path => new URL(path, self.registration.scope).href);
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(shell))));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys =>

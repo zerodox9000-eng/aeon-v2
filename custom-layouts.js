@@ -188,8 +188,8 @@ window.AeonInstallLayouts = function(Preview, helpers) {
     const bounds=node.getBoundingClientRect(),view=surface.getBoundingClientRect();
     return bounds.bottom<=Math.max(0,view.top)-240||bounds.top>=Math.min(window.innerHeight,view.bottom)+240;
   }
-  function addWindowPaging(viewport, pageCount, move) {
-    if(pageCount<2)return;
+  function addWindowArrows(viewport, positionCount, move) {
+    if(positionCount<2)return;
     const controls=el('div','window-page-controls');
     for(const [direction,label] of [[-1,'Previous option'],[1,'Next option']]){
       const control=button('',()=>move(direction),direction<0?'window-page-previous':'','ChevronDown');
@@ -894,7 +894,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       let round=Math.floor(startingPosition/width);
       const titleAt=entry=>entry.ids[round%entry.ids.length];
       const warmNextRound=()=>{
-        if(!autoEnabled()||page<0)return;
+        if(positions<2||page<0)return;
         for(const entry of entries.slice(page*pageSize,(page+1)*pageSize))if(entry.ids.length)warmCover?.(entry.ids[(round+1)%entry.ids.length],2);
       };
       let active,visible=false,timer,list,page=-1,pageMotion;
@@ -975,8 +975,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         },retry?250:Math.max(16,clock.nextAt-rotationTime()));
       };
       const initial=(autoEnabled()?cycle[startingPosition%width]:entries.find(entry=>entry.id===clock.feedId))||cycle[0]||entries[0];
-      const pageCount=Math.ceil(entries.length/pageSize);
-      addWindowPaging(viewport,pageCount,direction=>{
+      addWindowArrows(viewport,positions,direction=>{
         if(pageMotion)return;
         showPosition((shownPosition()+direction+positions)%positions,true,true);
         schedule();
@@ -1146,8 +1145,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(manual)this.writeHistory();
       };
       show(index);
-      const pageCount=Math.ceil(pool.length/size);
-      addWindowPaging(viewport,pageCount,direction=>{
+      addWindowArrows(viewport,pool.length,direction=>{
         if(pageMotion)return;
         show((index+direction+pool.length)%pool.length,true);
         schedule();
