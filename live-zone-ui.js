@@ -412,8 +412,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       const state = this.liveZoneState();
       const key = view === 'list' && tier>=0 ? 'list:'+tier : view;
       const updated = updatedLabel(state.updated[key]);
-      const snapshot = view === 'list' ? state.trending : view === 'catchup' ? state.catchup : null;
-      const failed = (snapshot?.failed ?? []).filter(id=>tier<0 || api.readingNowTier(snapshot.hourlyById?.get(id),snapshot.bounds)===tier).length;
+      const failed = view === 'catchup' ? state.catchup?.failed?.length : 0;
       return failed ? updated+' \u00b7 '+failed+' titles could not be fully checked' : updated;
     },
     updateLiveZoneControls() {
