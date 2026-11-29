@@ -329,6 +329,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       this.layouts.sections.forEach(migrateDesign);
       for(const page of PAGES)this.layouts.order[page]=Array.isArray(saved?.order?.[page])?[...new Set(saved.order[page])].filter(id=>this.layouts.sections.some(s=>s.id===id)):[];
       this.layouts.folders=Array.isArray(saved?.folders)?saved.folders:[];
+      this.layouts.myListOrder=Array.isArray(saved?.myListOrder)?[...new Set(saved.myListOrder)]:[];
       this.layouts.feedFolders=saved?.feedFolders||{};
       this.layouts.deletedFeeds=Array.isArray(saved?.deletedFeeds)?saved.deletedFeeds:[];
       this.layoutVersion=0;
@@ -395,7 +396,16 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       }catch{}
     },
     availableLayoutFeeds(personal) {
-      if(personal)return data.collections||[];
+      if(personal){
+        const positions=new Map(this.layouts.myListOrder.map((id,index)=>[id,index]));
+        const createdAt=new Map(this.customCollections().map(feed=>[feed.id,feed.createdAt]));
+        const created=id=>Date.parse(this.feedOverrides[id]?.createdAt ?? createdAt.get(id))||0;
+        return [...(data.collections||[])].sort((a,b)=>{
+          const aPosition=positions.get(a.id),bPosition=positions.get(b.id);
+          if(aPosition===undefined&&bPosition===undefined)return created(b.id)-created(a.id);
+          return (aPosition??-1)-(bPosition??-1);
+        });
+      }
       const defaults=window.AEON_DISCOVERY_DEFAULTS?.feeds;
       if(!defaults)return Object.values(feeds);
       const used=new Set(this.layouts.sections.flatMap(section=>section.feedIds));
@@ -423,7 +433,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         const name=el('input','layout-name');name.placeholder='Folder name';name.maxLength=80;name.setAttribute('aria-label','Folder name');
         wrapper.append(el('div','layout-folder-tools',[name,button('New folder',()=>{
           const label=name.value.trim();if(!label)return;
-          this.layouts.folders.push({id:'folder-'+navigationKey(),name:label});this.saveLayouts();name.value='';render();
+          this.layouts.folders.unshift({id:'folder-'+navigationKey(),name:label});this.saveLayouts();name.value='';render();
         },'small-btn')]));
       }
       const route=this.route;
@@ -474,6 +484,8 @@ window.AeonInstallLayouts = function(Preview, helpers) {
             folder.append(el('div','layout-folder-admin',[el('div','layout-folder-tools',[rename,remove]),reveal]));
           }
           const grid=el('div','home-topics layout-topic-grid');
+          const reorderable=manage&&personal&&!words.length;
+          if(reorderable)grid.classList.add('layout-order-list');
           for(const feed of items){
             const pill=this.layoutFeedPill(feed.id,()=>this.openLayoutFeed(feed.id,manage),false);if(!pill)continue;
             pill.setAttribute('aria-label','Preview '+feed.name);
@@ -488,7 +500,16 @@ window.AeonInstallLayouts = function(Preview, helpers) {
             add.setAttribute('aria-label','Add '+feed.name);
             const edit=button('Edit',()=>this.openFeedSettings(feed.id),'layout-picker-edit');
             edit.setAttribute('aria-label','Edit '+feed.name);
-            grid.append(el('div','layout-folder-item',[pill,el('div','layout-picker-actions',[edit,add])]));
+            const row=el('div',reorderable?'layout-folder-item layout-order-row layout-my-list-row':'layout-folder-item',
+              [pill,el('div','layout-picker-actions',[edit,add])]);
+            grid.append(row);
+            if(reorderable){
+              row.dataset.orderId=feed.id;
+              this.reorderControls(row,grid,ids=>{
+                this.layouts.myListOrder=ids;
+                this.saveLayouts();
+              },feed.name,{numbered:true});
+            }
           }
           if(!items.length)grid.append(el('p','small','Move feeds here from their current folder.'));
           folder.append(grid);results.append(folder);
