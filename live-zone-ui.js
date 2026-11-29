@@ -326,7 +326,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       };
       showStatus(moreHistory ? 'Loading older activity\u2026' : view === 'catchup' ? 'Loading title activity\u2026' : 'Contacting AniList\u2026');
       this.updateLiveZoneControls();
-      let hasUpdatedSnapshot = false;
+      let hasUpdatedSnapshot = false, catchupHasActivity = false;
       try {
         if (view === 'history') {
           state.history = await api.history(account,moreHistory ? state.history : null);
@@ -351,9 +351,8 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
           const ids = this.liveZoneCatchupRows().map(row=>row.media.id);
           const localByMedia = this.activityTitles();
           const working = state.catchupDraft;
-          const previous = state.catchup;
           const checked = new Set();
-          const snapshot = await api.titleActivity([ids],({samples,metadata,batch,sampled=[]})=>{
+          const snapshot = await api.titleActivity([ids],async ({samples,metadata,batch,received,sampled=[]})=>{
             for (const id of batch) checked.add(id);
             const updatedIds = new Set([...batch,...sampled]);
             if (updatedIds.size) {
@@ -361,6 +360,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
               for (const id of updatedIds) {
                 working.samples.set(id,samples.get(id));
                 if (metadata.has(id)) working.metadata.set(id,metadata.get(id));
+              }
+              if (received && sampled.length) catchupHasActivity = true;
+              if (catchupHasActivity) {
+                state.catchup = working;
+                state.updated.catchup = Date.now();
+                await this.saveLiveZoneResults().catch(()=>{});
               }
               this.updateVisibleLiveZoneCommunity(view);
             }
@@ -370,20 +375,21 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
             qualifies:(id,rows,media)=>
               api.summarize(rows,api.finalChapter(media,localByMedia.get(id)),{recentOnly:false}).chapter != null
           });
-          for (const id of snapshot.failed) {
-            if (!snapshot.samples.has(id) && previous?.samples.has(id)) snapshot.samples.set(id,previous.samples.get(id));
-            if (!snapshot.metadata.has(id) && previous?.metadata.has(id)) snapshot.metadata.set(id,previous.metadata.get(id));
+          if (!snapshot.failed.length || catchupHasActivity) {
+            state.catchup = snapshot;
+            state.updated.catchup = Date.now();
+          } else {
+            throw Error('Catch up refresh interrupted. Tap Refresh to try again.');
           }
-          state.catchup = snapshot;
         }
-        if (view === 'history' || hasUpdatedSnapshot) state.updated[statusKey] = Date.now();
+        if (view === 'history') state.updated[statusKey] = Date.now();
         showStatus(this.liveZoneUpdatedStatus(view));
         try { await this.saveLiveZoneResults(); } catch {
           showStatus('Updated, but this browser could not save the results.');
         }
       } catch (error) {
         if (error instanceof TypeError && !error.code) console.error('Live Zone could not render the update.',error);
-        showStatus(error.code === 'ANILIST_TRANSPORT' ? error.message+' Tap Refresh to try again.'
+        showStatus(catchup ? this.liveZoneUpdatedStatus(view) : error.code === 'ANILIST_TRANSPORT' ? error.message+' Tap Refresh to try again.'
           : error.status >= 500 ? 'AniList returned HTTP '+error.status+'. Refresh to try again.'
           : error instanceof TypeError ? 'Live Zone could not update the display.'
           : error.message || 'Could not load AniList data.');
@@ -427,14 +433,19 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
         const {groups,hourlyById,bounds} = await api.readingNowActivityGroups(this.liveZoneListRows().map(row=>row.media.id),ensureActive);
         Object.assign(draft,{eligibleIds:new Set(groups.flat()),hourlyById,bounds});
         const localByMedia = this.activityTitles();
-        const {failed} = await api.titleActivity(groups,({samples,metadata,batch,received,sampled=[]})=>{
+        const {failed} = await api.titleActivity(groups,async ({samples,metadata,batch,received,sampled=[]})=>{
           ensureActive();
           for (const id of new Set([...batch,...sampled])) {
             draft.samples.set(id,samples.get(id));
             if (metadata.has(id)) draft.metadata.set(id,metadata.get(id));
           }
           if (received) {
-            run.receivedActivity = true;
+            if (sampled.length) run.receivedActivity = true;
+            if (run.receivedActivity) {
+              run.checkpoint = this.saveReadingNowDraft(draft);
+              await run.checkpoint;
+              ensureActive();
+            }
             this.updateVisibleLiveZoneCommunity('list');
             if (!this.readingNowOrder && !this.readingNowDetail?.name) this.showReadingNowDetail('Activity received \u00b7 still checking');
           }
@@ -453,18 +464,24 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
     isReadingNowRunStale(run) {
       return !run.committing && Date.now()-run.lastResponseAt >= READING_NOW_STALE_MS;
     },
+    async saveReadingNowDraft(draft) {
+      const state = this.liveZoneState();
+      const {oldCompletedIds,...trending} = draft;
+      const updated = {...state.updated,list:Date.now()};
+      for (const [tier] of READING_NOW_FILTERS.slice(1)) updated['list:'+tier] = updated.list;
+      let saved = true;
+      try { await this.saveLiveZoneResults({trending,updated,oldCompletedIds}); }
+      catch { saved = false; }
+      return {trending,updated,oldCompletedIds,saved};
+    },
     async finishReadingNowRun(run,interrupted) {
       if (this.readingNowRun !== run || run.committing) return;
       run.committing = true;
       const state = this.liveZoneState();
       const keepResults = !interrupted || run.receivedActivity;
       if (keepResults) {
-        const {oldCompletedIds,...trending} = state.readingNowDraft;
-        const updated = {...state.updated,list:Date.now()};
-        for (const [tier] of READING_NOW_FILTERS.slice(1)) updated['list:'+tier] = updated.list;
-        let saved = true;
-        try { await this.saveLiveZoneResults({trending,updated,oldCompletedIds}); }
-        catch { saved = false; }
+        await run.checkpoint;
+        const {trending,updated,oldCompletedIds,saved} = await this.saveReadingNowDraft(state.readingNowDraft);
         Object.assign(state,{trending,updated,oldCompletedIds});
         state.statuses.list = saved ? this.liveZoneUpdatedStatus('list') : 'Updated, but this browser could not save the results.';
         for (const [tier] of READING_NOW_FILTERS.slice(1)) {
@@ -481,9 +498,8 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       } else {
         this.readingNowNeedsSync = false;
         this.readingNowOrder = null;
-        state.statuses.list = state.trending ? 'Refresh interrupted. Showing the last saved list.'
-          : 'Refresh interrupted. Tap Refresh to try again.';
-        for (const [tier] of READING_NOW_FILTERS.slice(1)) state.statuses['list:'+tier] = state.statuses.list;
+        state.statuses.list = this.liveZoneUpdatedStatus('list');
+        for (const [tier] of READING_NOW_FILTERS.slice(1)) delete state.statuses['list:'+tier];
         this.showReadingNowDetail('');
         this.redrawLiveZone();
       }
@@ -543,9 +559,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
     liveZoneUpdatedStatus(view, tier = -1) {
       const state = this.liveZoneState();
       const key = view === 'list' && tier>=0 ? 'list:'+tier : view;
-      const updated = updatedLabel(state.updated[key]);
-      const failed = view === 'catchup' ? state.catchup?.failed?.length : 0;
-      return failed ? updated+' \u00b7 '+failed+' titles could not be fully checked' : updated;
+      return updatedLabel(state.updated[key]);
     },
     updateLiveZoneControls() {
       const state = this.liveZoneState();
@@ -786,7 +800,6 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,titles,updateDateL
       const bounds = this.body.getBoundingClientRect();
       const before = new Map(cards.map(card=>[card,card.getBoundingClientRect()]));
       if (obsolete) {
-        this.showReadingNowDetail({prefix:'Removed\u00a0',name:obsolete.querySelector('.book-title').textContent,suffix:''});
         obsolete.remove();
       } else {
         const row = order[index];

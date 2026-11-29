@@ -237,7 +237,7 @@
         const rows = samples.get(id);
         return rows.length>=TITLE_SAMPLE_LIMIT || qualifies(id,rows,metadata.get(id));
       }) : batch;
-      onProgress({samples,metadata,batch:completed,received:true,sampled:[...grouped.keys()]});
+      await onProgress({samples,metadata,batch:completed,received:true,sampled:[...grouped.keys()]});
       if (completed.length===batch.length) break;
       const finished = new Set(completed);
       batch = batch.filter(id=>!finished.has(id));
