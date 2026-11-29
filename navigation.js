@@ -574,6 +574,7 @@
       });
       document.addEventListener('visibilitychange', () => {
         if(document.visibilityState==='visible')this.updateHomeSelfActivity();
+        this.resumeLiveZoneCommunityDisplay();
         if(document.visibilityState==='hidden'){this.scrollMotion?.cancel();this.finishNavigationTransition();this.cancelSharedTransition();this.pendingDetailMotion=null;this.pageAnimation?.cancel();}
       });
       window.addEventListener('online',()=>this.updateHomeSelfActivity());
@@ -3660,6 +3661,7 @@
       this.appSettingsButton.setAttribute('aria-pressed',String(['settings','learn'].includes(this.route.type)));
       this.renderBottomNav();
       this.renderBody(false);
+      if(this.readingNowNeedsSync || this.catchupNeedsSync || this.readingNowOrder) this.resumeLiveZoneCommunityDisplay();
       this.writeHistory();
       if (animate) this.motion();
       const doc=this.runtimeFrame.contentDocument;
