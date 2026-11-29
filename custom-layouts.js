@@ -395,17 +395,18 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(value!==previous)localStorage.setItem(key,value);
       }catch{}
     },
+    orderMyLists(lists) {
+      const positions=new Map(this.layouts.myListOrder.map((id,index)=>[id,index]));
+      const createdAt=new Map(this.customCollections().map(feed=>[feed.id,feed.createdAt]));
+      const created=id=>Date.parse(this.feedOverrides[id]?.createdAt ?? createdAt.get(id))||0;
+      return [...lists].sort((a,b)=>{
+        const aPosition=positions.get(a.id),bPosition=positions.get(b.id);
+        if(aPosition===undefined&&bPosition===undefined)return created(b.id)-created(a.id);
+        return (aPosition??-1)-(bPosition??-1);
+      });
+    },
     availableLayoutFeeds(personal) {
-      if(personal){
-        const positions=new Map(this.layouts.myListOrder.map((id,index)=>[id,index]));
-        const createdAt=new Map(this.customCollections().map(feed=>[feed.id,feed.createdAt]));
-        const created=id=>Date.parse(this.feedOverrides[id]?.createdAt ?? createdAt.get(id))||0;
-        return [...(data.collections||[])].sort((a,b)=>{
-          const aPosition=positions.get(a.id),bPosition=positions.get(b.id);
-          if(aPosition===undefined&&bPosition===undefined)return created(b.id)-created(a.id);
-          return (aPosition??-1)-(bPosition??-1);
-        });
-      }
+      if(personal)return this.orderMyLists(data.collections||[]);
       const defaults=window.AEON_DISCOVERY_DEFAULTS?.feeds;
       if(!defaults)return Object.values(feeds);
       const used=new Set(this.layouts.sections.flatMap(section=>section.feedIds));

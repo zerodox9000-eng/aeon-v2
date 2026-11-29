@@ -1174,7 +1174,7 @@
       const close=button('',()=>history.back(),'selection-close','X');close.setAttribute('aria-label','Close list picker');
       sheet.append(el('div','sheet-head',[el('h3','',pretty(action)+' to list'),close]),el('p','summary',this.selection.ids.size+' selected'));
       const list=el('div','destination-list');
-      for(const feed of this.customCollections().filter(f=>f.id!==this.selection.source)){
+      for(const feed of this.orderMyLists(this.customCollections()).filter(f=>f.id!==this.selection.source)){
         const count=[...this.selection.ids].filter(id=>feed.titleIds.includes(id)).length;
         const covered=count===this.selection.ids.size;
         const unavailable=action!=='move'&&(covered||feed.titleIds.length>=500);
