@@ -15,6 +15,7 @@
         return await window.AeonActivityApi.request(query,variables,{liveZone:true,cost,timeoutMs:attempt ? 40000 : 20000});
       } catch (error) {
         if (!error.retryable || attempt===2) throw error;
+        if (error.status!==429) await new Promise(resolve=>setTimeout(resolve,1000*2**attempt+Math.random()*250));
       }
     }
   }
@@ -34,10 +35,10 @@
     return window.AeonFinalChapter(local) ?? (media?.status === 'FINISHED' ? media.chapters : null);
   }
 
-  function summarize(rows, final, now=Math.floor(Date.now()/1000)) {
+  function summarize(rows, final, {recentOnly=true,now=Math.floor(Date.now()/1000)} = {}) {
     const readers = new Set(), counts = new Map();
     const sample = uniqueActivities(rows.filter(item=>
-      item.createdAt > now-LIVE_READER_WINDOW && item.createdAt <= now
+      item.createdAt <= now && (!recentOnly || item.createdAt > now-LIVE_READER_WINDOW)
     ));
     for (const item of sample) {
       const chapter = chapterFor(item,final);
@@ -53,7 +54,7 @@
       chapter:winner?.[0] ?? null,
       readers:winner?.[1].readers ?? 0,
       sampleSize:sample.length,
-      expiresAt:winner?.[1].expiresAt ?? null
+      expiresAt:recentOnly ? winner?.[1].expiresAt ?? null : null
     };
   }
 
@@ -102,6 +103,52 @@
   }
 
   const TITLE_BATCH_SIZE = 50;
+  const TITLE_SAMPLE_LIMIT = 20;
+  const MIN_HOURLY_ACTIVITY = 5;
+  const LEGACY_ACTIVITY_BOUNDS = {high:20,low:9};
+
+  function readingNowTier(score, bounds = LEGACY_ACTIVITY_BOUNDS) {
+    if (!(score>=MIN_HOURLY_ACTIVITY)) return -1;
+    if (score>=bounds.high && score>bounds.low) return 0;
+    if (score<=bounds.low && score<bounds.high) return 2;
+    return 1;
+  }
+
+  function readingNowBounds(scores) {
+    const sorted = [...scores].sort((a,b)=>b-a);
+    if (!sorted.length) return undefined;
+    const quarter = Math.max(1,Math.round(sorted.length/4));
+    return {high:sorted[quarter-1],low:sorted.at(-quarter)};
+  }
+
+  async function readingNowActivityGroups(ids,selectedTier=-1,savedBounds) {
+    const groups = [[],[],[]], hourlyById = new Map();
+    const scores = new Map();
+    const unique = [...new Set(ids)].filter(validId);
+    const knownBounds = selectedTier>=0 ? savedBounds : undefined;
+    for (let page=1;page<=Math.ceil(unique.length/TITLE_BATCH_SIZE);page++) {
+      const data = await request(
+        'query AeonReadingNowHourly($ids:[Int],$page:Int!){Page(page:$page,perPage:50){pageInfo{hasNextPage} media(id_in:$ids,type:MANGA,sort:TRENDING_DESC){id trending}}}',
+        {ids:unique,page});
+      const result = data?.Page;
+      if (!Array.isArray(result?.media)) throw Error('AniList hourly activity is unavailable.');
+      let belowCutoff = false;
+      for (const title of result.media) {
+        if (!(title.trending>=MIN_HOURLY_ACTIVITY) ||
+            (knownBounds && readingNowTier(title.trending,knownBounds)>selectedTier)) belowCutoff = true;
+        else scores.set(title.id,title.trending);
+      }
+      if (belowCutoff || !result.pageInfo?.hasNextPage) break;
+    }
+    const bounds = knownBounds ?? readingNowBounds(scores.values());
+    for (const [id,score] of scores) {
+      const tier = readingNowTier(score,bounds);
+      if (selectedTier>=0 && tier!==selectedTier) continue;
+      groups[tier].push(id);
+      hourlyById.set(id,score);
+    }
+    return {groups,hourlyById,bounds};
+  }
 
   const batches = function* (ids) {
     for (let offset=0;offset<ids.length;offset+=TITLE_BATCH_SIZE) {
@@ -109,50 +156,68 @@
     }
   };
 
-  async function collect(titleBatches, samples, metadata, failed, onProgress, windowBounds, sparseCandidates) {
-    const retry = !sparseCandidates;
-    for (const batch of titleBatches) {
+  async function* collect(group, samples, metadata, failed, onProgress, windowBounds, qualifies) {
+    const recentOnly = windowBounds.after !== undefined;
+    const afterFilter = recentOnly ? ',createdAt_greater:$after' : '';
+    const afterDeclaration = recentOnly ? ',$after:Int!' : '';
+    let batch = group, page = 1;
+    while (batch.length) {
       const batchIds = new Set(batch);
-      // Exclude previously collected rows when re-querying a sparse group.
-      const seen = retry ? [...new Set(batch.flatMap(id=>samples.get(id).map(row=>row.id)))] : [];
-      for (const page of [1,2]) {
-        const exclusion = seen.length ? ',id_not_in:$seen' : '';
-        const declaration = seen.length ? ',$seen:[Int]' : '';
-        const variables = {ids:batch,page,...windowBounds,...(seen.length ? {seen} : {})};
-        let data;
-        try {
-          data = await request(
-            'query AeonLiveTitles($ids:[Int],$page:Int!,$after:Int!,$before:Int!'+declaration+'){'+
-            'sample:Page(page:$page,perPage:50){pageInfo{hasNextPage} activities(mediaId_in:$ids,type:MANGA_LIST,createdAt_greater:$after,createdAt_lesser:$before'+exclusion+',sort:ID_DESC){... on ListActivity{'+activityFields+' media{id status chapters}}}}}',
-            variables);
-        } catch (error) {
-          if (!error.retryable) throw error;
-          for (const id of batch) failed.add(id);
-          onProgress({samples,metadata,batch:[],retry});
-          break;
-        }
-        const sample = data?.sample;
-        if (!Array.isArray(sample?.activities)) throw Error('Title activity is unavailable.');
-        for (const id of batch) if (!samples.has(id)) samples.set(id,[]);
-        const grouped = new Map();
-        for (const row of sample.activities) {
-          const id = row?.media?.id;
-          if (!batchIds.has(id)) continue;
-          metadata.set(id,row.media);
-          if (!grouped.has(id)) grouped.set(id,[]);
-          grouped.get(id).push(row);
-        }
-        for (const [id,rows] of grouped) samples.set(id,uniqueActivities([...samples.get(id),...rows]));
-        onProgress({samples,metadata,batch,retry});
-        if (!sample.pageInfo?.hasNextPage) break;
-        if (page === 2 && sparseCandidates) for (const id of batch) sparseCandidates.add(id);
+      const seen = batch.flatMap(id=>(samples.get(id) || []).map(row=>row.id));
+      const exclusion = seen.length ? ',id_not_in:$seen' : '';
+      const declaration = seen.length ? ',$seen:[Int]' : '';
+      const variables = {ids:batch,page,...windowBounds,...(seen.length ? {seen} : {})};
+      let data;
+      try {
+        data = await request(
+          'query AeonLiveTitles($ids:[Int],$page:Int!,$before:Int!'+afterDeclaration+declaration+'){'+
+          'sample:Page(page:$page,perPage:50){pageInfo{hasNextPage} activities(mediaId_in:$ids,type:MANGA_LIST,createdAt_lesser:$before'+afterFilter+exclusion+',sort:ID_DESC){... on ListActivity{'+activityFields+' media{id status chapters}}}}}',
+          variables);
+      } catch (error) {
+        if (!error.retryable) throw error;
+        for (const id of batch) failed.add(id);
+        break;
       }
+      const sample = data?.sample;
+      if (!Array.isArray(sample?.activities)) throw Error('Title activity is unavailable.');
+      for (const id of batch) if (!samples.has(id)) samples.set(id,[]);
+      const grouped = new Map();
+      for (const row of sample.activities) {
+        const id = row?.media?.id;
+        if (!batchIds.has(id)) continue;
+        metadata.set(id,row.media);
+        if (!grouped.has(id)) grouped.set(id,[]);
+        grouped.get(id).push(row);
+      }
+      let added = 0;
+      for (const [id,rows] of grouped) {
+        const previous = samples.get(id);
+        const entries = uniqueActivities([...previous,...rows],TITLE_SAMPLE_LIMIT);
+        samples.set(id,entries);
+        added += entries.length-previous.length;
+      }
+      const hasNext = Boolean(sample.pageInfo?.hasNextPage);
+      const completed = hasNext ? batch.filter(id=>{
+        const rows = samples.get(id);
+        return rows.length>=TITLE_SAMPLE_LIMIT || qualifies(id,rows,metadata.get(id));
+      }) : batch;
+      onProgress({samples,metadata,batch:completed,received:true,sampled:[...grouped.keys()]});
+      if (completed.length===batch.length) break;
+      const finished = new Set(completed);
+      batch = batch.filter(id=>!finished.has(id));
+      // Empty or short results can still have a next page.
+      page = added ? 1 : page+1;
+      if (page>100) {
+        for (const id of batch) failed.add(id);
+        break;
+      }
+      yield;
     }
   }
 
-  async function titleActivity(groups,onProgress) {
+  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies}) {
     const seen = new Set();
-    const titleBatches = groups.flatMap(group=>{
+    const batchesByGroup = groups.map(group=>{
       const ids = [];
       for (const id of group) {
         if (!validId(id) || seen.has(id)) continue;
@@ -163,13 +228,25 @@
     });
     const samples = new Map(), metadata = new Map(), failed = new Set();
     const now = Math.floor(Date.now()/1000);
-    const windowBounds = {after:now-LIVE_READER_WINDOW,before:now+1};
-    const sparseCandidates = new Set();
-    await collect(titleBatches,samples,metadata,failed,onProgress,windowBounds,sparseCandidates);
-    const sparse = [...sparseCandidates].filter(id=>samples.get(id).length<50);
-    await collect(batches(sparse),samples,metadata,failed,onProgress,windowBounds);
+    const windowBounds = {before:now+1};
+    if (recentOnly) windowBounds.after = now-LIVE_READER_WINDOW;
+    const pending = [];
+    for (const titleBatches of batchesByGroup) {
+      const streams = [];
+      for (const batch of titleBatches) {
+        const stream = collect(batch,samples,metadata,failed,onProgress,windowBounds,qualifies);
+        if (!(await stream.next()).done) streams.push(stream);
+      }
+      if (streams.length) pending.push(streams);
+    }
+    while (pending.length) {
+      const tier = pending.shift();
+      const stream = tier.shift();
+      if (!(await stream.next()).done) tier.push(stream);
+      if (tier.length) pending.push(tier);
+    }
     return {samples,metadata,failed:[...failed]};
   }
 
-  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,titleActivity};
+  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,titleActivity,readingNowTier,readingNowActivityGroups};
 })();

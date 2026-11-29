@@ -11,26 +11,28 @@
     else if(following?.kind==='titles'){declarations.push('$mediaIds:[Int]');filters.push('mediaId_in:$mediaIds');variables.mediaIds=following.ids;}
     return {query:`query AeonActivity(${declarations.join(',')}){Page(page:$page,perPage:50){pageInfo{hasNextPage} activities(${filters.join(',')}){... on ListActivity{${activityFields}}}}}`,variables};
   }
-  const LIVE_REQUEST_GAP_MS=2200,DEFAULT_REQUEST_GAP_MS=3000;
-  const REQUESTS_PER_MINUTE=25;
+  const DEFAULT_REQUEST_GAP_MS=3000;
+  const REQUESTS_PER_MINUTE=30;
   let queue=Promise.resolve();
   const readBudget=()=>{try{return JSON.parse(localStorage.getItem('aeon-activity-budget')||'{}');}catch{return {};}};
   const writeBudget=value=>{try{localStorage.setItem('aeon-activity-budget',JSON.stringify(value));}catch{}};
   const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-  const cooldownUntil = (headers,now) => {
+  const COOLDOWN_FALLBACK_MS = [10000,30000,60000];
+  const providerRetryAt = (headers,now) => {
     const retry = headers.get('Retry-After');
     const retryAt = retry && /^\d+$/.test(retry) ? now+Number(retry)*1000 : Date.parse(retry || '');
     const resetAt = Number(headers.get('X-RateLimit-Reset'))*1000;
     const validReset = resetAt > now && resetAt <= now+86400000 ? resetAt : 0;
     const next = Math.max(retryAt || 0,validReset);
-    return next >= now ? next : now+60000;
+    return next > now ? next : 0;
   };
   const rateLimitError = () => Object.assign(Error('AniList rate limit reached (HTTP 429). Try again after the cooldown.'),{status:429,retryable:true});
   const budgetUsage=()=>{
-    const budget=readBudget(),now=Date.now(),limit=Math.max(1,Math.min(REQUESTS_PER_MINUTE,(Number(budget.limit)||30)-1));
+    const budget=readBudget(),now=Date.now(),limit=Math.max(1,Math.min(REQUESTS_PER_MINUTE,Number(budget.limit)||REQUESTS_PER_MINUTE));
     const sent=(Array.isArray(budget.sent)?budget.sent:[]).filter(t=>Number.isFinite(t)&&t>now-60000).sort((a,b)=>a-b);
     const available=Math.max(0,limit-sent.length);
-    const nextAt=Math.max(budget.providerCooldownUntil||0,budget.nextAt||0,budget.completedAt?budget.completedAt+LIVE_REQUEST_GAP_MS:sent.length?sent[sent.length-1]+LIVE_REQUEST_GAP_MS:0,available?0:sent[sent.length-limit]+60001);
+    const pace=Math.ceil(60000/limit)+50;
+    const nextAt=Math.max(budget.providerCooldownUntil||0,budget.nextAt||0,sent.length?sent.at(-1)+pace:0,available?0:sent[sent.length-limit]+60001);
     return {used:sent.length,available,limit,nextAt,sent,budget};
   };
   async function withBudgetLock(action){
@@ -54,7 +56,6 @@
     get nextAt(){return budgetUsage().nextAt;},
     get usage(){const {used,available,limit,nextAt}=budgetUsage();return {used,available,limit,nextAt};},
     request(query,variables,options={}){
-      const gap=options.liveZone?LIVE_REQUEST_GAP_MS:DEFAULT_REQUEST_GAP_MS;
       const cost=options.cost||1;
       const task=async()=>{
         let token;
@@ -65,13 +66,13 @@
             if(flight?.until>now)return {wait:Math.min(250,flight.until-now)};
             if(cost>usage.limit)throw Error('This AniList query exceeds the current request budget.');
             const quotaAt=usage.available<cost ? usage.sent[usage.sent.length-usage.limit+cost-1]+60001 : 0;
-            const nextAt=Math.max(usage.nextAt,quotaAt,usage.budget.completedAt?usage.budget.completedAt+gap:0);
+            const nextAt=Math.max(usage.nextAt,quotaAt,!options.liveZone&&usage.budget.completedAt?usage.budget.completedAt+DEFAULT_REQUEST_GAP_MS:0);
             if(nextAt>now)return {wait:nextAt-now};
             const token=now+':'+Math.random();writeBudget({...usage.budget,sent:[...usage.sent,...Array(cost).fill(now)],inFlight:{token,until:now+timeout+3000}});return {token};
           });
           if(slot.token){token=slot.token;break;}
-          if(slot.wait>61000)throw Error('Aeon is waiting for the AniList cooldown. Try again in '+Math.ceil(slot.wait/1000)+' seconds.');
-          await delay(slot.wait);
+          if(!options.liveZone && slot.wait>61000)throw Error('Aeon is waiting for the AniList cooldown. Try again in '+Math.ceil(slot.wait/1000)+' seconds.');
+          await delay(Math.min(slot.wait,60000));
         }
         try{
           const response=await fetch(window.AeonLocalActivityEnabled ? '/aeon-data/activity' : 'https://graphql.anilist.co',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(timeout)});
@@ -79,17 +80,25 @@
           const updateRateLimit = throttled => withBudgetLock(()=>{
             const latest=readBudget();
             if(advertised>0)latest.limit=Math.min(30,advertised);
-            if(throttled || remaining==='0')latest.providerCooldownUntil=Math.max(latest.providerCooldownUntil||0,cooldownUntil(response.headers,Date.now()));
+            if(throttled || remaining==='0'){
+              const now=Date.now(),retryAt=providerRetryAt(response.headers,now);
+              const step=Math.min(latest.cooldownFallbackStep||0,COOLDOWN_FALLBACK_MS.length-1);
+              latest.providerCooldownUntil=Math.max(latest.providerCooldownUntil||0,retryAt||now+COOLDOWN_FALLBACK_MS[step]);
+              if(!retryAt)latest.cooldownFallbackStep=Math.min(step+1,COOLDOWN_FALLBACK_MS.length-1);
+            }else if(response.ok){
+              delete latest.cooldownFallbackStep;
+            }
             writeBudget(latest);
           });
-          await updateRateLimit(response.status===429);
-          if(response.status===429)throw rateLimitError();
-          if(!response.ok)throw Object.assign(Error(response.status===404?'No AniList user found with that name.':'Could not reach AniList. Please try again.'),{status:response.status,retryable:response.status===408||response.status>=500});
-          const result=await response.json();
-          if(result.errors?.some(error=>error.status===429)){
-            await updateRateLimit(true);
-            throw rateLimitError();
+          if(!response.ok){
+            await updateRateLimit(response.status===429);
+            if(response.status===429)throw rateLimitError();
+            throw Object.assign(Error(response.status===404?'No AniList user found with that name.':'Could not reach AniList. Please try again.'),{status:response.status,retryable:response.status===408||response.status>=500});
           }
+          const result=await response.json();
+          const throttled=result.errors?.some(error=>error.status===429);
+          await updateRateLimit(throttled);
+          if(throttled)throw rateLimitError();
           if(result.errors?.length)throw Object.assign(Error(result.errors.some(e=>e.status===404)?'No AniList user found with that name.':'AniList could not load this. Please try again.'),{status:result.errors[0]?.status,retryable:result.errors.every(e=>!e.status||e.status===429||e.status>=500)});
           return result.data;
         }catch(error){
@@ -101,7 +110,7 @@
           }
           throw error;
         }finally{
-          await withBudgetLock(()=>{const latest=readBudget(),now=Date.now();if(latest.inFlight?.token===token)delete latest.inFlight;latest.completedAt=now;latest.nextAt=Math.max(latest.nextAt||0,now+gap);writeBudget(latest);});
+          await withBudgetLock(()=>{const latest=readBudget(),now=Date.now();if(latest.inFlight?.token===token)delete latest.inFlight;latest.completedAt=now;if(!options.liveZone)latest.nextAt=Math.max(latest.nextAt||0,now+DEFAULT_REQUEST_GAP_MS);writeBudget(latest);});
         }
       };
       const result=queue.then(task,task);queue=result.catch(()=>{});return result;

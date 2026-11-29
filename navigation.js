@@ -992,7 +992,6 @@
       card.dataset.titleId = id;
       card.append(poster, el('span', 'book-title', title.name));
       this.bindCoverHold(card, id);
-      this.liveZoneCoverBadge(card);
       if(this.selection?.ids.has(id)){
         card.classList.add('selected');
         poster.append(el('span','cover-selection-mark',icon('Check')));
