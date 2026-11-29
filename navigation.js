@@ -2932,7 +2932,14 @@
       this.phone.classList.add('detail-pending');
       this.mountDetailUnderlay(this.pendingDetailUnderlay);this.pendingDetailUnderlay=null;
       const cover=doc.querySelector('.detail-cover');
-      const ready=Promise.all([cover?.decode?.().catch(()=>{}),doc.fonts?.ready.catch(()=>{})]);
+      const artSource=this.route.coverSource || cover?.currentSrc || cover?.src;
+      const art=origin?.cover && artSource ? el('img','shared-cover-flight') : null;
+      if(art){
+        art.alt='';art.decoding='sync';art.draggable=false;art.src=artSource;
+      }
+      let decodedArt=null;
+      const prepareArt=art?.decode ? art.decode().then(()=>{decodedArt=art;},()=>{}) : Promise.resolve().then(()=>{decodedArt=art;});
+      const ready=Promise.all([prepareArt,cover?.decode?.().catch(()=>{}),doc.fonts?.ready.catch(()=>{})]);
       await Promise.race([ready,new Promise(resolve=>setTimeout(resolve,100))]);
       await nextPaint();await nextPaint();
       if(preparation.cancelled || this.detailPreparation!==preparation || this.route.type!=='title' || String(this.route.title)!==preparation.id)return;
@@ -2946,7 +2953,7 @@
       const clock=primedMotionClock();
       this.primedDetailEntry={clock,animation:animateOwned(this.runtimeFrame,[{transform:'translateX(100%)',opacity:1},{transform:'translateX(0)',opacity:1}],{duration:380,easing:DETAIL_EASING},clock)};
       this.phone.classList.remove('detail-pending');
-      if(!this.startSharedTransition(origin,doc)){this.activateDetailUnderlay(clock,false);this.enterDetailContent(clock);}
+      if(!this.startSharedTransition(origin,doc,decodedArt)){this.activateDetailUnderlay(clock,false);this.enterDetailContent(clock);}
 
     }
     enterDetailContent(clock={start:null}) {
@@ -2971,11 +2978,13 @@
       border.style.boxShadow=`inset 0 0 0 1px color-mix(in srgb,${accent} 68%,#fff 32%)`;
       add(border,from,to);
     }
-    startSharedTransition(origin, doc) {
+    startSharedTransition(origin, doc, art) {
       const cover=doc.querySelector('.detail-cover');
       const heading=doc.querySelector('.detail-page h1');
       const rank=[...doc.querySelectorAll('.detail-stat')].find(element=>element.querySelector('span')?.textContent.trim()==='Fan Rank');
-      if (!origin?.cover || !cover || Math.abs(origin.viewport-this.phone.clientWidth)>2) return false;
+      if (!origin?.cover || !cover || !art?.complete || !art.naturalWidth || Math.abs(origin.viewport-this.phone.clientWidth)>2) return false;
+      const coverEnd=this.sharedBox(cover,true);
+      if(!coverEnd)return false;
       const flight=this.sharedFlight={id:String(this.route.title),clock:this.primedDetailEntry?.clock||primedMotionClock(),animations:[],overlays:[],hidden:[]};
       const hide=element=>hideMotionElement(flight,element);
       const geometry=box=>({left:box.left+'px',top:box.top+'px',width:box.width+'px',height:box.height+'px',borderRadius:box.borderRadius});
@@ -2992,8 +3001,6 @@
         if(panel)for(const key of ['backgroundColor','borderColor','boxShadow']){first[key]=from[key];last[key]=to[key];}
         flight.animations.push(animateOwned(element,[first,last],{duration:380,easing:DETAIL_EASING,fill:'both'},flight.clock));
       };
-      const coverEnd=this.sharedBox(cover,true);
-      const art=el('img','shared-cover-flight');art.alt='';art.src=this.route.coverSource || cover.currentSrc || cover.src;art.decoding='sync';art.draggable=false;
       hide(cover.closest('.detail-cover-shell')||cover);add(art,origin.cover,coverEnd);
       this.addCoverFlightBorder(cover,origin.cover,coverEnd,add);
       if(origin.title && heading){
@@ -3012,7 +3019,11 @@
         if(value)add(el('div','shared-rank-value',value.textContent),origin.rankValue,valueEnd,true);
         if(label)add(el('div','shared-rank-label',label.textContent),origin.rankLabel,labelEnd,true);
       }
-      this.activateDetailUnderlay(flight.clock);
+      // Give the stationary cover copy a paint before hiding the source card.
+      void (async()=>{
+        await nextPaint();await nextPaint();
+        if(this.sharedFlight===flight)this.activateDetailUnderlay(flight.clock);
+      })();
       this.enterDetailContent(flight.clock);
       this.completeSharedFlightOnClock(flight,()=>{
         if(this.route.type==='title' && String(this.route.title)===flight.id){
