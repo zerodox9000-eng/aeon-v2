@@ -1737,7 +1737,7 @@
         const style = doc.createElement('style');
         style.textContent = '.bottom-nav{display:none!important}.detail-page{padding-bottom:calc(94px + env(safe-area-inset-bottom))!important}';
         doc.head.append(style);
-        const previewStyles=doc.createElement('link');previewStyles.rel='stylesheet';previewStyles.href='../runtime-preview.css?v=124';doc.head.append(previewStyles);
+        const previewStyles=doc.createElement('link');previewStyles.rel='stylesheet';previewStyles.href='../runtime-preview.css?v=125';doc.head.append(previewStyles);
         doc.addEventListener('click', event => {
           const releaseYear=event.target.closest('[data-detail-fact="Year"] strong');
           if(releaseYear){this.toggleReleaseDate(releaseYear);return;}
@@ -3672,6 +3672,7 @@
       this.appSettingsButton.setAttribute('aria-pressed',String(['settings','learn'].includes(this.route.type)));
       this.renderBottomNav();
       this.renderBody(false);
+      if(animate&&this.body.classList.contains('layout-page'))this.syncIncomingLayoutRotations?.();
       if(this.readingNowNeedsSync || this.catchupNeedsSync || this.readingNowOrder) this.resumeLiveZoneCommunityDisplay();
       this.writeHistory();
       if (animate) this.motion();

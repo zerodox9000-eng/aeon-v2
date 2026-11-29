@@ -28,21 +28,18 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   const layoutClocks=new Map();
   const layoutPreparations=new Map();
   const visibleLayoutFrames=new WeakMap();
-  let elapsedBeforeLoad=0,pausedAt=document.hidden?performance.now():null,pausedTime=0,saveQueued=false;
+  const loadedAt=Date.now();
+  let elapsedBeforeLoad=0,saveQueued=false;
   try{
     const saved=JSON.parse(sessionStorage.getItem(rotationStorage));
     if(Number.isFinite(saved?.activeTime)&&Number.isFinite(saved.savedAt)){
-      elapsedBeforeLoad=saved.activeTime+Math.max(0,Date.now()-saved.savedAt)-performance.now();
+      elapsedBeforeLoad=saved.activeTime+Math.max(0,loadedAt-saved.savedAt);
       for(const [key,clock] of saved.clocks||[]){
         if(Number.isFinite(clock?.position)&&Number.isFinite(clock.nextAt)){clock.key=key;layoutClocks.set(key,clock);}
       }
     }
   }catch{}
-  document.addEventListener('visibilitychange',()=>{
-    if(document.hidden)pausedAt=performance.now();
-    else if(pausedAt!==null){pausedTime+=performance.now()-pausedAt;pausedAt=null;}
-  });
-  const rotationTime=()=>elapsedBeforeLoad+(pausedAt??performance.now())-pausedTime;
+  const rotationTime=()=>elapsedBeforeLoad+Math.max(0,Date.now()-loadedAt);
   function saveLayoutClocks() {
     saveQueued=false;
     try{
@@ -100,15 +97,6 @@ window.AeonInstallLayouts = function(Preview, helpers) {
     clock.nextAt=rotationTime()+(clock.interval||rotationInterval);
     queueClockSave();
   }
-  function resumeVisibleRotation(clock,position) {
-    if(clock.detailPause)return;
-    const now=rotationTime();
-    if(now<clock.nextAt)return;
-    const missed=Math.floor((now-clock.nextAt)/clock.interval)+1;
-    clock.nextAt+=missed*clock.interval;
-    clock.position=position;
-    queueClockSave();
-  }
   function bindLayoutClock(surface,clock,{pause,resume,capture}={}) {
     if(surface)surface.__aeonLayoutClock=clock;
     clock.onPause=pause||null;
@@ -118,9 +106,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   function visibleMountPosition(clock,count,surface) {
     return advanceRotationClock(clock,count).position;
   }
-  function rememberVisibleFrame(surface,clock,frame) {
+  function rememberVisibleFrame(surface,frame,sync) {
     if(!visibleLayoutFrames.has(surface))visibleLayoutFrames.set(surface,new Map());
-    visibleLayoutFrames.get(surface).set(clock,frame);
+    visibleLayoutFrames.get(surface).set(frame,sync);
   }
   function markRotationVisible(clock,position,count,force=false,title=position) {
     clock.visiblePosition=position;
@@ -281,6 +269,14 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   }
   const proto=Preview.prototype;
   Object.assign(proto,{
+    syncIncomingLayoutRotations() {
+      const frames=visibleLayoutFrames.get(this.body);
+      if(!frames)return;
+      for(const [frame,sync] of frames){
+        if(!this.body.contains(frame)){frames.delete(frame);continue;}
+        if(!outsideSurface(frame,this.body))sync();
+      }
+    },
     pauseLayoutClockForDetail(card) {
       for(let node=card;node&&node!==this.phone;node=node.parentElement){
         const clock=node.__aeonLayoutClock;
@@ -990,9 +986,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           if(!frame.isConnected){observer.disconnect();return;}
           if(document.hidden||this.body!==surface||this.navigationTransition||this.sharedFlight||pageMotion){schedule(true);return;}
           if(rotationTime()<clock.nextAt){schedule();return;}
-          const next=(round*width+cycle.indexOf(active)+1)%positions;
-          showPosition(next,true);
-          markRotationVisible(clock,next,positions,true,visibleTitle());
+          const {position:next}=advanceRotationClock(clock,positions);
+          if(next!==shownPosition())showPosition(next,true);
+          markRotationVisible(clock,next,positions,false,visibleTitle());
           schedule();
         },retry?250:Math.max(16,clock.nextAt-rotationTime()));
       };
@@ -1009,7 +1005,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       bindLayoutClock(frame,clock,{pause:()=>{clearTimeout(timer);timer=null;},resume:()=>schedule(),capture:shownPosition});
       warmNextRound();
       const stopApproach=watchLayoutApproach(frame,surface,()=>{
-        if(visible||!autoEnabled())return;
+        if(visible||this.navigationTransition||!autoEnabled())return;
         const position=advanceRotationClock(clock,positions).position;
         if(position!==shownPosition())showPosition(position,false);
       },{clock,enabled:autoEnabled});
@@ -1017,14 +1013,19 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(!frame.isConnected){clearTimeout(timer);stopApproach();observer.disconnect();return;}
         const inView=entry.isIntersecting;
         if(visible===inView)return;
-        if(inView&&autoEnabled())resumeVisibleRotation(clock,shownPosition());
+        if(inView&&!this.navigationTransition&&autoEnabled())syncPosition();
         visible=inView;
         if(visible&&autoEnabled()){
-          rememberVisibleFrame(surface,clock,frame);
+          rememberVisibleFrame(surface,frame,syncPosition);
           markRotationVisible(clock,shownPosition(),positions,false,visibleTitle());
         }
         schedule();
       });
+      const syncPosition=()=>{
+        if(pageMotion||!autoEnabled())return;
+        const {position}=advanceRotationClock(clock,positions);
+        if(position!==shownPosition())showPosition(position,false);
+      };
       if(positions>1&&autoEnabled())observer.observe(frame);
       return frame;
     },
@@ -1061,24 +1062,31 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         timer=setTimeout(()=>{
           if(!rail.isConnected){stopApproach();visibility.disconnect();return;}
           if(!document.hidden&&!rail.closest('[hidden]')&&
-            ['home','explore'].includes(this.route.type)&&!this.navigationTransition&&!this.sharedFlight){
+            PAGES.includes(this.route.type)&&!this.navigationTransition&&!this.sharedFlight){
             const next=advanceRotationClock(clock,pool.length).position;
             if(next!==position){position=next;draw(true);}
           }
           schedule();
-        },Math.max(16,clock.nextAt-rotationTime()));
+        },Math.max(this.navigationTransition||this.sharedFlight||document.hidden?180:16,clock.nextAt-rotationTime()));
       };
-      const catchUp=()=>{
-        if(visible||!rail.isConnected)return;
+      const surface=this.body;
+      const syncPosition=()=>{
+        if(pool.length<=width)return;
         const next=advanceRotationClock(clock,pool.length).position;
         if(next!==position){position=next;draw(false);}
+      };
+      const catchUp=()=>{
+        if(!visible&&!this.navigationTransition&&rail.isConnected)syncPosition();
       };
       bindLayoutClock(rail,clock,{pause:()=>{clearTimeout(timer);timer=null;},resume:()=>schedule(),capture:()=>position});
       const stopApproach=watchLayoutApproach(rail,this.body,catchUp,{clock});
       const visibility=new IntersectionObserver(([entry])=>{
         if(!rail.isConnected){clearTimeout(timer);stopApproach();visibility.disconnect();return;}
         const inView=entry.isIntersecting;
-        if(inView&&!visible)resumeVisibleRotation(clock,position);
+        if(inView&&!visible){
+          rememberVisibleFrame(surface,rail,syncPosition);
+          if(!this.navigationTransition)syncPosition();
+        }
         visible=inView;schedule();
       });
       draw(false);visibility.observe(rail);
@@ -1127,8 +1135,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           if(!frame.isConnected){observer.disconnect();return;}
           if(document.hidden||this.body!==surface||this.navigationTransition||this.sharedFlight||pageMotion){schedule(true);return;}
           if(rotationTime()<clock.nextAt){schedule();return;}
-          show((index+1)%pool.length);
-          markRotationVisible(clock,index,pool.length,true,pool[index]);
+          const {position}=advanceRotationClock(clock,pool.length);
+          if(position!==index)show(position);
+          markRotationVisible(clock,index,pool.length,false,pool[index]);
           schedule();
         },retry?250:Math.max(16,clock.nextAt-rotationTime()));
       };
@@ -1175,12 +1184,12 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       warmNeighborhood();
       bindLayoutClock(frame,clock,{pause:()=>{clearTimeout(timer);timer=null;},resume:()=>schedule(),capture:()=>index});
       const stopApproach=watchLayoutApproach(frame,surface,()=>{
-        if(visible||pageMotion)return;
+        if(visible||pageMotion||this.navigationTransition)return;
         warmNeighborhood();
         const position=advanceRotationClock(clock,pool.length).position;
         if(position===index)return;
         prepareCatchUp(covers,position,()=>{
-          if(!frame.isConnected||visible||pageMotion||position!==advanceRotationClock(clock,pool.length).position||!outsideSurface(frame,surface))return;
+          if(!frame.isConnected||visible||pageMotion||this.navigationTransition||position!==advanceRotationClock(clock,pool.length).position||!outsideSurface(frame,surface))return;
           show(position,false,false);
           warmNeighborhood();
         });
@@ -1189,15 +1198,20 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(!frame.isConnected){clearTimeout(timer);stopApproach();observer.disconnect();return;}
         const inView=entry.isIntersecting;
         if(visible===inView)return;
-        if(inView)resumeVisibleRotation(clock,index);
+        if(inView&&!this.navigationTransition)syncPosition();
         visible=inView;
         if(visible){
-          rememberVisibleFrame(surface,clock,frame);
+          rememberVisibleFrame(surface,frame,syncPosition);
           markRotationVisible(clock,index,pool.length,false,pool[index]);
           warmNeighborhood();
         }
         schedule();
       });
+      const syncPosition=()=>{
+        if(pageMotion)return;
+        const {position}=advanceRotationClock(clock,pool.length);
+        if(position!==index)show(position,false,false);
+      };
       observer.observe(frame);
       return frame;
     },
@@ -1318,10 +1332,13 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           if(!carousel.isConnected){stopCountdown();visibility.disconnect();return;}
           if(!canRotate()){schedule(true);return;}
           if(rotationTime()<nextAt){schedule();return;}
-          move(1);
-        },retry?clock.interval:duration);
+          const {position}=advanceRotationClock(clock,pageCount);
+          nextAt=clock.nextAt;
+          if(position!==index)moveTo(position,1,true,false);
+          else schedule();
+        },retry?(this.navigationTransition?180:clock.interval):duration);
       };
-      const moveTo=(target,direction,animate=true)=>{
+      const moveTo=(target,direction,animate=true,resetClock=true)=>{
         if(target===index||motion)return;
         stopCountdown();
         const old=viewport.querySelector('.feed-showcase-slide:not(.is-leaving,.is-cover-ahead)');
@@ -1347,7 +1364,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         incoming.onfinish=()=>{
           old.remove();outgoing.cancel();incoming.cancel();heightMotion?.cancel();
           viewport.style.removeProperty('height');viewport.classList.remove('is-moving');
-          motion=null;restart();schedule();
+          motion=null;if(resetClock)restart();schedule();
           if(openAfterTurn){
             openAfterTurn=false;
             if(carousel.isConnected&&this.body===surface)next.querySelector('.cover-card')?.click();
@@ -1408,14 +1425,14 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         fitWidth=width;fitSlide();
       });
       const catchUp=()=>{
-        if(clock.detailPause||visible||motion||pageCount<2||!outsideSurface(carousel,surface))return;
+        if(clock.detailPause||visible||motion||this.navigationTransition||pageCount<2||!outsideSurface(carousel,surface))return;
         warmNeighborhood();
         if(rotationTime()>=nextAt){
           const target=advanceRotationClock(clock,pageCount).position,deadline=clock.nextAt;
           nextAt=clock.nextAt;
           if(target===index)return;
           prepareCatchUp(covers,target,()=>{
-            if(!carousel.isConnected||visible||motion||clock.nextAt!==deadline||!outsideSurface(carousel,surface))return;
+            if(!carousel.isConnected||visible||motion||this.navigationTransition||clock.nextAt!==deadline||!outsideSurface(carousel,surface))return;
             nextAt=clock.nextAt;
             moveTo(target,1,false);
           });
@@ -1428,14 +1445,20 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         const inView=entry.isIntersecting;
         if(visible!==inView){
           if(inView){
-            resumeVisibleRotation(clock,index);
-            rememberVisibleFrame(surface,clock,carousel);
+            if(!this.navigationTransition)syncPosition();
+            rememberVisibleFrame(surface,carousel,syncPosition);
             markRotationVisible(clock,index,pageCount,false,pool[index]);
             nextAt=clock.nextAt;
           }
-          visible=inView;if(visible)warmNeighborhood();schedule();
+          visible=inView;if(visible&&!this.navigationTransition)warmNeighborhood();schedule();
         }
       });
+      const syncPosition=()=>{
+        if(motion)return;
+        const {position}=advanceRotationClock(clock,pageCount);
+        nextAt=clock.nextAt;
+        if(position!==index)moveTo(position,1,false);
+      };
       resize.observe(viewport);
       visibility.observe(carousel);
       return carousel;
@@ -1506,6 +1529,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         clearTimeout(timer);
         progressMotion?.cancel();
         if(!visible||moving||ids.length<2||clock.detailPause)return;
+        if(!usable()){timer=setTimeout(schedule,180);return;}
         const remaining=Math.max(16,clock.nextAt-rotationTime());
         progressMotion=animateOwned(fill,[
           {transform:'scaleX('+Math.max(0,1-remaining/clock.interval)+')'},
@@ -1515,7 +1539,11 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           if(!panel.isConnected){observer.disconnect();return;}
           if(!visible||moving)return;
           if(!usable()){timer=setTimeout(advance,180);return;}
-          turn(1);
+          if(rotationTime()<clock.nextAt){schedule();return;}
+          if(rotationTime()-clock.nextAt<clock.interval){turn(1);return;}
+          const {position}=advanceRotationClock(clock,ids.length);
+          if(position!==index){index=position;draw();}
+          schedule();
         };
         timer=setTimeout(advance,remaining);
       };
@@ -1529,6 +1557,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           const ready=()=>{
             if(waitingCover!==pending||!image.naturalWidth)return;
             clearTimeout(waitingCoverTimer);image.removeEventListener('load',ready);waitingCover=null;
+            if(this.navigationTransition){schedule();return;}
             turn(direction);
           };
           pending.ready=ready;
@@ -1601,7 +1630,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       warmBeyond();
       bindLayoutClock(panel,clock,{pause:()=>{clearTimeout(timer);timer=null;progressMotion?.cancel();progressMotion=null;},resume:()=>schedule(),capture:()=>index});
       const stopApproach=watchLayoutApproach(panel,surface,()=>{
-        if(visible||moving)return;
+        if(visible||moving||this.navigationTransition)return;
         warmBeyond();
         const position=advanceRotationClock(clock,ids.length).position;
         if(position!==index){index=position;draw();}
@@ -1635,14 +1664,19 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         const inView=entry.isIntersecting;
         if(visible!==inView){
           if(inView){
-            resumeVisibleRotation(clock,index);
-            rememberVisibleFrame(surface,clock,panel);
+            if(!this.navigationTransition)syncPosition();
+            rememberVisibleFrame(surface,panel,syncPosition);
             markRotationVisible(clock,index,ids.length,false,at(0));
           }
           visible=inView;
         }
         schedule();
       });
+      const syncPosition=()=>{
+        if(moving||waitingCover)return;
+        const {position}=advanceRotationClock(clock,ids.length);
+        if(position!==index){index=position;draw();}
+      };
       observer.observe(panel);
       return panel;
     },

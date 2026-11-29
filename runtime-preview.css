@@ -421,4 +421,4 @@ html.aeon-runtime-theme .detail-cover-shell:not([data-aeon-motion-hidden]):has(.
   vertical-align: middle;
 }
 
-html .aeon-loading-art:is(.is-visible,.is-outgoing) { animation-duration: 10s; }
+html .aeon-loading-art:is(.is-visible,.is-outgoing) { animation-duration: 7s; }

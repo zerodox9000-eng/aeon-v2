@@ -11,7 +11,10 @@
 }
 .live-zone-tabs.updates-tabs { margin-bottom: 14px; }
 .live-zone-history-results { position: relative; }
-.live-zone-history-results[data-columns="2"] .updates-day-label { font-size: 24px; }
+.live-zone-history-results[data-columns="2"] .updates-day-label,
+.live-zone-grid[data-columns="2"] > .reading-now-tier-heading { font-size: 24px; }
+.live-zone-grid > .reading-now-tier-heading { grid-column: 1 / -1; }
+.live-zone-grid > .reading-now-tier-heading:not(:first-child) { margin-top: 10px; }
 .live-zone-tabs.updates-tabs button { font-size: clamp(10px, 3.75cqi, 13px); }
 .live-zone-toolbar .live-zone-segments { width: 100%; }
 .live-zone-you-tabs.updates-tabs,
