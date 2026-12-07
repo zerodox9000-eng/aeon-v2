@@ -1086,7 +1086,20 @@
       if (!this.selection) {after?.();return;}
       if(this.selectionClosing)return;
       this.selectionClosing = true; this.afterSelection = after;
-      history.go(this.destinationAction ? -2 : -1);
+      history.go(this.selection.detailOnly || !this.destinationAction ? -1 : -2);
+    }
+    openDetailDestinations(id) {
+      if (!this.runtime?.ready || !Number.isFinite(id) || this.coverViewer) return;
+      if (this.selection) {
+        if (!this.selectionClosing) this.finishSelection(() => this.openDetailDestinations(id));
+        return;
+      }
+      this.capture(); this.writeHistory();
+      this.selection = { source: null, ids: new Set([id]), detailOnly: true };
+      this.destinationAction = 'add';
+      this.destinationIds = new Set();
+      history.pushState({ ...history.state, aeonDestination: 'add', aeonCoverSelection: this.selectionState() }, '', location.href);
+      this.renderSelection();
     }
     openDestinations(action) {
       this.destinationAction = action; this.destinationIds = new Set();
@@ -1099,7 +1112,7 @@
       this.toastTimer=setTimeout(()=>this.toastNode?.remove(),2600);
     }
     renderSelection() {
-      const next = this.selection?.ids || new Set();
+      const next = this.selection?.detailOnly ? new Set() : (this.selection?.ids || new Set());
       const previous = this.previousSelected || new Set();
       const changed = new Set([...previous,...next]);
       for (const id of changed) {
@@ -1203,7 +1216,9 @@
         this.toast((result.moved??result.added)+' '+(action==='move'?'moved':action==='copy'?'copied':'added')+(result.full?' · '+result.full+' could not fit':''));
         this.finishSelection();
       },'apply-destinations');apply.disabled=!this.destinationIds?.size;
-      sheet.append(apply);overlay.append(sheet);overlay.onclick=event=>{if(event.target===overlay)history.back();};this.phone.append(overlay);
+      sheet.append(apply);overlay.append(sheet);overlay.onclick=event=>{if(event.target===overlay)history.back();};
+      overlay.onkeydown=event=>{if(event.key==='Escape'){event.preventDefault();history.back();}};
+      this.phone.append(overlay);
       animateOwned(sheet,[{opacity:0,transform:'translateY(28px)'},{opacity:1,transform:'translateY(0)'}],{duration:220,easing:'cubic-bezier(.2,.75,.2,1)'});
       close.focus();
     }
@@ -1744,6 +1759,12 @@
           if(this.releaseDatePopup && !this.releaseDatePopup.panel.contains(event.target))this.closeReleaseDate();
           const cover=event.target.closest('.detail-page .detail-cover:not(.cover-fallback)');
           if(cover){event.preventDefault();this.openCoverViewer(cover);return;}
+          const addToList=event.target.closest('.detail-page .detail-add-to-list');
+          if(addToList){
+            event.preventDefault();event.stopImmediatePropagation();
+            if(!addToList.disabled&&this.route.type==='title')this.openDetailDestinations(Number(this.route.title));
+            return;
+          }
           const toggle=event.target.closest('.switch'),thumb=toggle?.querySelector('.switch-thumb');
           if(thumb){
             const from=doc.defaultView.getComputedStyle(thumb).transform;
@@ -3284,7 +3305,7 @@
       search.dataset.backVisible=String(show);
     }
     openCoverViewer(source) {
-      if(this.coverViewer||this.sharedFlight||!source.currentSrc)return;
+      if(this.coverViewer||this.sharedFlight||this.selection||!source.currentSrc)return;
       const box=this.sharedBox(source,true),bounds=this.phone.getBoundingClientRect();
       if(!box)return;
       const layer=el('div','cover-viewer');layer.setAttribute('role','dialog');layer.setAttribute('aria-modal','true');layer.setAttribute('aria-label','Full cover. Tap anywhere to close');layer.tabIndex=-1;
@@ -3578,15 +3599,32 @@
         try{
           file=await encode();
         }catch(error){
-          if(error.name!=='SecurityError'||!(window.AEON_COVER_PROXY||window.AeonAndroid))throw error;
+          if(error.name!=='SecurityError')throw error;
           const src=window.AeonCoverStore.source?.(image.currentSrc)||image.currentSrc;
-          const response=await fetch('/aeon-cover-image?src='+encodeURIComponent(src),{signal:AbortSignal.timeout(9000)});
-          if(!response.ok)throw error;
-          const url=URL.createObjectURL(await response.blob());
+          let response=null;
+          if(window.AEON_COVER_PROXY||window.AeonAndroid){
+            try{
+              const proxied=await fetch('/aeon-cover-image?src='+encodeURIComponent(src),{signal:AbortSignal.timeout(9000)});
+              if(proxied.ok)response=proxied;
+            }catch{}
+          }
+          if(!response){
+            for(const cacheMode of [undefined,'reload']){
+              try{
+                const fetched=await fetch(src,{mode:'cors',credentials:'omit',...(cacheMode?{cache:cacheMode}:{}),signal:AbortSignal.timeout(9000)});
+                if(fetched.ok){response=fetched;break;}
+              }catch{}
+            }
+          }
+          if(!response?.ok)throw error;
+          const blob=await response.blob();
+          if(!blob.size)throw error;
+          const url=URL.createObjectURL(blob);
           try{
             const exportImage=new Image();
             exportImage.src=url;
             await exportImage.decode();
+            if(viewer.closing)return;
             canvas.width=canvas.width;
             paint(exportImage);
             file=await encode();
