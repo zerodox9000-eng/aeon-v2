@@ -75,7 +75,7 @@
           await delay(Math.min(slot.wait,60000));
         }
         try{
-          const response=await fetch(window.AeonLocalActivityEnabled ? '/aeon-data/activity' : 'https://graphql.anilist.co',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(timeout)});
+          const response=await fetch(window.AeonLocalActivityEnabled ? '/aeon-data/activity' : 'https://graphql.anilist.co',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(timeout)});
           const advertised=Number(response.headers.get('X-RateLimit-Limit')),remaining=response.headers.get('X-RateLimit-Remaining');
           const updateRateLimit = throttled => withBudgetLock(()=>{
             const latest=readBudget();

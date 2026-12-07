@@ -284,5 +284,60 @@
     return {samples,metadata,failed:[...failed]};
   }
 
-  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowActivityGroups};
+  const RECOMMENDATIONS_QUERY =
+    'query AeonLiveRecommendations($mediaId:Int){' +
+    'p1:Page(page:1,perPage:50){...ListPage}' +
+    'p2:Page(page:2,perPage:50){...ListPage}' +
+    'p3:Page(page:3,perPage:50){...ListPage}' +
+    'p4:Page(page:4,perPage:50){...ListPage}' +
+    'p5:Page(page:5,perPage:50){...ListPage}' +
+    'p6:Page(page:6,perPage:50){...ListPage}' +
+    '}' +
+    'fragment ListPage on Page{' +
+    'mediaList(mediaId:$mediaId,sort:SCORE_DESC){' +
+    'score(format:POINT_100)' +
+    'user{id favourites{manga(page:1,perPage:25){nodes{id favourites countryOfOrigin title{english romaji}}}}}' +
+    '}' +
+    '}';
+
+  async function relatedManhwa(mediaId) {
+    if (!validId(mediaId)) throw Error('Enter a valid AniList manga ID.');
+    const data = await request(RECOMMENDATIONS_QUERY,{mediaId},1);
+    const pages = ['p1','p2','p3','p4','p5','p6'].map(key=>data?.[key]?.mediaList);
+    if (pages.every(page=>!Array.isArray(page))) throw Error('Recommendations are unavailable right now.');
+    const entries = pages.flatMap(page=>Array.isArray(page) ? page : []);
+    const seenUsers = new Set(), candidates = new Map();
+    let fanCount = 0;
+    for (const entry of entries) {
+      const userId = entry?.user?.id;
+      if ((entry?.score ?? 0)<70 || !validId(userId) || seenUsers.has(userId)) continue;
+      seenUsers.add(userId);
+      const favs = entry.user.favourites?.manga?.nodes;
+      if (!Array.isArray(favs) || !favs.some(m=>m?.id===mediaId)) continue;
+      fanCount += 1;
+      const seenInUser = new Set();
+      for (const m of favs) {
+        if (!m || m.id===mediaId || m.countryOfOrigin!=='KR' || !(m.favourites>0) || seenInUser.has(m.id)) continue;
+        seenInUser.add(m.id);
+        let candidate = candidates.get(m.id);
+        if (!candidate) {
+          candidate = {
+            id:m.id,
+            title:m.title?.english || m.title?.romaji || ('AniList title '+m.id),
+            globalFavs:m.favourites,
+            shared:0
+          };
+          candidates.set(m.id,candidate);
+        }
+        candidate.shared += 1;
+      }
+    }
+    const items = [...candidates.values()]
+      .filter(candidate=>candidate.shared>=2)
+      .map(candidate=>({...candidate,score:(candidate.shared**2)/candidate.globalFavs}))
+      .sort((a,b)=>b.score-a.score || b.shared-a.shared || a.id-b.id);
+    return {mediaId,fanCount,entryCount:entries.length,items};
+  }
+
+  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowActivityGroups,relatedManhwa};
 })();

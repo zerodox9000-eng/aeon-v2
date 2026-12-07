@@ -3718,7 +3718,7 @@
       if(doc&&this.route.type!=='title')this.syncAppAccent(doc);
     }
   }
-  window.AeonInstallLiveZone(Preview,{el,button,icon,titles,updateDateLabel,animateOwned,DETAIL_EASING});
+  window.AeonInstallLiveZone(Preview,{el,button,icon,image,titles,updateDateLabel,animateOwned,DETAIL_EASING});
   window.AeonInstallLayouts(Preview,{el,button,icon,image,observeCover,pruneCoverLoads,prepareCoverAccent,warmCover,animateOwned,DETAIL_EASING,feeds,titles,data,groups,pretty,navigationKey});
   const visibleViewport=window.visualViewport;
   if(visibleViewport){
