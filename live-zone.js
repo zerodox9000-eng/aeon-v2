@@ -13,11 +13,11 @@
     for (let attempt=0; ;attempt++) {
       try {
         ensureActive?.();
-        const result = await window.AeonActivityApi.request(query,variables,{liveZone:true,cost,timeoutMs:attempt ? 40000 : 20000});
+        const result = await window.AeonActivityApi.request(query,variables,{liveZone:true,cost,timeoutMs:attempt ? 40000 : 20000,signal:ensureActive?.signal});
         ensureActive?.(true);
         return result;
       } catch (error) {
-        if (!error.retryable || attempt===2) throw error;
+        if (error.code === 'AEON_CANCELLED' || !error.retryable || attempt===2) throw error;
         if (error.status!==429) await new Promise(resolve=>setTimeout(resolve,1000*2**attempt+Math.random()*250));
       }
     }
@@ -177,8 +177,9 @@
       }
       if (belowCutoff || !result.pageInfo?.hasNextPage) break;
     }
-    const bounds = readingNowBounds(scores.values());
-    for (const [id,score] of scores) {
+    const ordered = [...scores.entries()].sort((a,b)=>b[1]-a[1]);
+    const bounds = readingNowBounds(ordered.map(([,score])=>score));
+    for (const [id,score] of ordered) {
       const tier = readingNowTier(score,bounds);
       groups[tier].push(id);
       hourlyById.set(id,score);
@@ -186,18 +187,19 @@
     return {groups,hourlyById,bounds};
   }
 
-  const batches = function* (ids) {
-    for (let offset=0;offset<ids.length;offset+=TITLE_BATCH_SIZE) {
-      yield ids.slice(offset,offset+TITLE_BATCH_SIZE);
+  const batches = function* (ids, size = TITLE_BATCH_SIZE) {
+    for (let offset=0;offset<ids.length;offset+=size) {
+      yield ids.slice(offset,offset+size);
     }
   };
 
-  async function* collect(group, samples, metadata, failed, onProgress, windowBounds, qualifies, ensureActive) {
+  async function* collect(group, samples, metadata, failed, exhausted, onProgress, windowBounds, qualifies, ensureActive, maxChecks = Infinity) {
     const recentOnly = windowBounds.after !== undefined;
     const afterFilter = recentOnly ? ',createdAt_greater:$after' : '';
     const afterDeclaration = recentOnly ? ',$after:Int!' : '';
-    let batch = group, page = 1;
+    let batch = group, page = 1, checks = 0;
     while (batch.length) {
+      checks += 1;
       const batchIds = new Set(batch);
       const seen = batch.flatMap(id=>(samples.get(id) || []).map(row=>row.id));
       const exclusion = seen.length ? ',id_not_in:$seen' : '';
@@ -233,12 +235,13 @@
         added += entries.length-previous.length;
       }
       const hasNext = Boolean(sample.pageInfo?.hasNextPage);
+      if (!hasNext) for (const id of batch) exhausted.add(id);
       const completed = hasNext ? batch.filter(id=>{
         const rows = samples.get(id);
         return rows.length>=TITLE_SAMPLE_LIMIT || qualifies(id,rows,metadata.get(id));
       }) : batch;
       await onProgress({samples,metadata,batch:completed,received:true,sampled:[...grouped.keys()]});
-      if (completed.length===batch.length) break;
+      if (completed.length===batch.length || checks>=maxChecks) break;
       const finished = new Set(completed);
       batch = batch.filter(id=>!finished.has(id));
       // Empty or short results can still have a next page.
@@ -251,7 +254,7 @@
     }
   }
 
-  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive}) {
+  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive,batchSize=TITLE_BATCH_SIZE,maxChecks=Infinity,sequential=false,retryRemaining=false}) {
     const seen = new Set();
     const batchesByGroup = groups.map(group=>{
       const ids = [];
@@ -260,26 +263,35 @@
         seen.add(id);
         ids.push(id);
       }
-      return [...batches(ids)];
+      return [...batches(ids,batchSize)];
     });
-    const samples = new Map(), metadata = new Map(), failed = new Set();
+    const samples = new Map(), metadata = new Map(), failed = new Set(), exhausted = new Set();
     const now = Math.floor(Date.now()/1000);
     const windowBounds = {before:now+1};
     if (recentOnly) windowBounds.after = now-LIVE_READER_WINDOW;
-    const pending = [];
-    for (const titleBatches of batchesByGroup) {
-      const streams = [];
-      for (const batch of titleBatches) {
-        const stream = collect(batch,samples,metadata,failed,onProgress,windowBounds,qualifies,ensureActive);
-        if (!(await stream.next()).done) streams.push(stream);
+    const runGroupBatches = async titleBatches=>{
+      const tier = titleBatches.map(batch=>
+        collect(batch,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks)
+      );
+      if (sequential) {
+        for (const stream of tier) while (!(await stream.next()).done) {}
+      } else {
+        while (tier.length) {
+          const stream = tier.shift();
+          if (!(await stream.next()).done) tier.push(stream);
+        }
       }
-      if (streams.length) pending.push(streams);
-    }
-    while (pending.length) {
-      const tier = pending.shift();
-      const stream = tier.shift();
-      if (!(await stream.next()).done) tier.push(stream);
-      if (tier.length) pending.push(tier);
+    };
+    for (const titleBatches of batchesByGroup) await runGroupBatches(titleBatches);
+    if (retryRemaining) {
+      const remaining = [];
+      for (const id of seen) {
+        if (exhausted.has(id) || failed.has(id)) continue;
+        const rows = samples.get(id) || [];
+        if (rows.length >= TITLE_SAMPLE_LIMIT || qualifies(id,rows,metadata.get(id))) continue;
+        remaining.push(id);
+      }
+      if (remaining.length) await runGroupBatches([...batches(remaining,batchSize)]);
     }
     return {samples,metadata,failed:[...failed]};
   }

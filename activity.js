@@ -57,10 +57,20 @@
     get usage(){const {used,available,limit,nextAt}=budgetUsage();return {used,available,limit,nextAt};},
     request(query,variables,options={}){
       const cost=options.cost||1;
+      const signal=options.signal;
+      const cancelledError=()=>Object.assign(Error('Request cancelled.'),{name:'AbortError',code:'AEON_CANCELLED',retryable:false});
+      const waitMs=ms=>new Promise((resolve,reject)=>{
+        if(signal?.aborted)return reject(cancelledError());
+        const onAbort=()=>{clearTimeout(timer);reject(cancelledError());};
+        const timer=setTimeout(()=>{signal?.removeEventListener('abort',onAbort);resolve();},ms);
+        signal?.addEventListener('abort',onAbort,{once:true});
+      });
       const task=async()=>{
+        if(signal?.aborted)throw cancelledError();
         let token;
         const timeout=Math.max(1000,Math.min(60000,Number(options.timeoutMs)||20000));
         for(;;){
+          if(signal?.aborted)throw cancelledError();
           const slot=await withBudgetLock(()=>{
             const usage=budgetUsage(),now=Date.now(),flight=usage.budget.inFlight;
             if(flight?.until>now)return {wait:Math.min(250,flight.until-now)};
@@ -72,10 +82,17 @@
           });
           if(slot.token){token=slot.token;break;}
           if(!options.liveZone && slot.wait>61000)throw Error('Aeon is waiting for the AniList cooldown. Try again in '+Math.ceil(slot.wait/1000)+' seconds.');
-          await delay(Math.min(slot.wait,60000));
+          await waitMs(Math.min(slot.wait,60000));
+        }
+        const controller=new AbortController();
+        const timeoutTimer=setTimeout(()=>controller.abort(Object.assign(Error('TimeoutError'),{name:'TimeoutError'})),timeout);
+        const onAbort=()=>controller.abort(cancelledError());
+        if(signal){
+          if(signal.aborted)onAbort();
+          else signal.addEventListener('abort',onAbort,{once:true});
         }
         try{
-          const response=await fetch(window.AeonLocalActivityEnabled ? '/aeon-data/activity' : 'https://graphql.anilist.co',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(timeout)});
+          const response=await fetch(window.AeonLocalActivityEnabled ? '/aeon-data/activity' : 'https://graphql.anilist.co',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({query,variables}),signal:controller.signal});
           const advertised=Number(response.headers.get('X-RateLimit-Limit')),remaining=response.headers.get('X-RateLimit-Remaining');
           const updateRateLimit = throttled => withBudgetLock(()=>{
             const latest=readBudget();
@@ -102,6 +119,7 @@
           if(result.errors?.length)throw Object.assign(Error(result.errors.some(e=>e.status===404)?'No AniList user found with that name.':'AniList could not load this. Please try again.'),{status:result.errors[0]?.status,retryable:result.errors.every(e=>!e.status||e.status===429||e.status>=500)});
           return result.data;
         }catch(error){
+          if(signal?.aborted || error.code==='AEON_CANCELLED')throw cancelledError();
           if(options.liveZone && ['TimeoutError','AbortError','TypeError'].includes(error.name)){
             const timedOut=error.name!=='TypeError';
             throw Object.assign(Error(timedOut?'AniList took too long to respond.':'The connection to AniList was interrupted.'),{
@@ -110,6 +128,8 @@
           }
           throw error;
         }finally{
+          clearTimeout(timeoutTimer);
+          signal?.removeEventListener('abort',onAbort);
           await withBudgetLock(()=>{const latest=readBudget(),now=Date.now();if(latest.inFlight?.token===token)delete latest.inFlight;latest.completedAt=now;if(!options.liveZone)latest.nextAt=Math.max(latest.nextAt||0,now+DEFAULT_REQUEST_GAP_MS);writeBudget(latest);});
         }
       };

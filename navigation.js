@@ -3127,7 +3127,7 @@
       const label=poster?.querySelector('.live-zone-history-overlay');
       if(!label?.isConnected)return;
       const clock={start:null};
-      const timing={duration:180,easing:'ease-out',fill:'both'};
+      const timing={duration:260,easing:'ease-out',fill:'both'};
       for(const layer of label.children){
         const frames=[{opacity:0},{opacity:1}];
         if(layer.classList.contains('live-zone-history-blur')){
