@@ -120,9 +120,9 @@
           return result.data;
         }catch(error){
           if(signal?.aborted || error.code==='AEON_CANCELLED')throw cancelledError();
-          if(options.liveZone && ['TimeoutError','AbortError','TypeError'].includes(error.name)){
-            const timedOut=error.name!=='TypeError';
-            throw Object.assign(Error(timedOut?'AniList took too long to respond.':'The connection to AniList was interrupted.'),{
+          if(options.liveZone && (['TimeoutError','AbortError','TypeError'].includes(error.name) || error instanceof SyntaxError)){
+            const interrupted=error.name==='TypeError' || error instanceof SyntaxError;
+            throw Object.assign(Error(interrupted?'The connection to AniList was interrupted.':'AniList took too long to respond.'),{
               code:'ANILIST_TRANSPORT',retryable:true,cause:error
             });
           }

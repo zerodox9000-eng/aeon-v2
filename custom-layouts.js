@@ -305,7 +305,19 @@ window.AeonInstallLayouts = function(Preview, helpers) {
     },
     seedDiscoveryLayout() {
       const preset=window.AEON_DISCOVERY_DEFAULTS;
-      if(!preset||localStorage.getItem(STORE)!==null)return;
+      if(!preset)return;
+      if(localStorage.getItem('aeon-recent-pop-min-v1')!=='1'){
+        try{
+          const overrides=JSON.parse(localStorage.getItem('aeon-preview-feed-overrides')||'{}');
+          const recent=overrides['3536ac60-670b-4199-bac2-374640f05fe4'];
+          if(recent?.filters && recent.updatedAt==='2026-10-06T07:24:50.966Z' && recent.filters.minPopularity===null){
+            recent.filters.minPopularity=50;
+            localStorage.setItem('aeon-preview-feed-overrides',JSON.stringify(overrides));
+          }
+          localStorage.setItem('aeon-recent-pop-min-v1','1');
+        }catch{}
+      }
+      if(localStorage.getItem(STORE)!==null)return;
       const overrides=JSON.parse(localStorage.getItem('aeon-preview-feed-overrides')||'{}');
       localStorage.setItem('aeon-preview-feed-overrides',JSON.stringify({...preset.feeds,...overrides}));
       localStorage.setItem('aeon-feed-window-auto',JSON.stringify((preset.feedWindowAuto||[]).map(id=>'layout:'+id)));
