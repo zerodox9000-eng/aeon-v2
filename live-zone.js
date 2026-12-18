@@ -9,7 +9,7 @@
   const newest = (a,b) => b.createdAt-a.createdAt || b.id-a.id;
   const uniqueActivities = (rows,limit=100) => [...new Map(rows.map(row=>[row.id,row])).values()].sort(newest).slice(0,limit);
   const validId = id => Number.isInteger(id) && id > 0 && id <= 2147483647;
-  async function request(query,variables,cost=1,ensureActive) {
+  async function request(query,variables,cost=1,ensureActive,attempts=3) {
     for (let attempt=0; ;attempt++) {
       try {
         ensureActive?.();
@@ -17,7 +17,7 @@
         ensureActive?.(true);
         return result;
       } catch (error) {
-        if (error.code === 'AEON_CANCELLED' || !error.retryable || attempt===2) throw error;
+        if (error.code === 'AEON_CANCELLED' || !error.retryable || attempt===attempts-1) throw error;
         if (error.status!==429) await new Promise(resolve=>setTimeout(resolve,1000*2**attempt+Math.random()*250));
       }
     }
@@ -160,7 +160,7 @@
     return {high:sorted[quarter-1],low:sorted.at(-quarter)};
   }
 
-  async function readingNowActivityGroups(ids,ensureActive) {
+  async function readingNowActivityGroups(ids,ensureActive,onPage) {
     const groups = [[],[],[]], hourlyById = new Map();
     const scores = new Map();
     const unique = [...new Set(ids)].filter(validId);
@@ -171,10 +171,15 @@
       const result = data?.Page;
       if (!Array.isArray(result?.media)) throw Error('AniList hourly activity is unavailable.');
       let belowCutoff = false;
+      const received = [];
       for (const title of result.media) {
         if (!(title.trending>=MIN_HOURLY_ACTIVITY)) belowCutoff = true;
-        else scores.set(title.id,title.trending);
+        else if (!scores.has(title.id)) {
+          scores.set(title.id,title.trending);
+          received.push([title.id,title.trending]);
+        }
       }
+      onPage?.(received);
       if (belowCutoff || !result.pageInfo?.hasNextPage) break;
     }
     const ordered = [...scores.entries()].sort((a,b)=>b[1]-a[1]);
@@ -254,7 +259,30 @@
     }
   }
 
-  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive,batchSize=TITLE_BATCH_SIZE,maxChecks=Infinity,sequential=false,retryRemaining=false}) {
+  async function individualTitleActivities(ids, samples, metadata, windowBounds, ensureActive) {
+    const recentOnly = windowBounds.after !== undefined;
+    const declarations = ids.map((_,i)=>'$id'+i+':Int!');
+    const variables = {...windowBounds};
+    const fields = ids.map((id,i)=>{
+      variables['id'+i] = id;
+      return 's'+i+':Page(page:1,perPage:20){activities(mediaId_in:[$id'+i+'],type:MANGA_LIST,createdAt_lesser:$before'+
+        (recentOnly ? ',createdAt_greater:$after' : '')+',sort:ID_DESC){... on ListActivity{'+activityFields+' media{id status chapters}}}}';
+    });
+    const data = await request(
+      'query AeonLiveSingleTitles('+[...declarations,'$before:Int!',...(recentOnly ? ['$after:Int!'] : [])].join(',')+'){'+fields.join(' ')+'}',
+      variables,1,ensureActive,1);
+    const unavailable = new Set();
+    ids.forEach((id,i)=>{
+      const result = data?.['s'+i]?.activities;
+      if (!Array.isArray(result)) { unavailable.add(id); return; }
+      const rows = result.filter(row=>row?.media?.id === id);
+      if (rows[0]?.media) metadata.set(id,{...metadata.get(id),...rows[0].media});
+      samples.set(id,uniqueActivities([...(samples.get(id) || []),...rows],TITLE_SAMPLE_LIMIT));
+    });
+    return unavailable;
+  }
+
+  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive,batchSize=TITLE_BATCH_SIZE,maxChecks=Infinity,sequential=false,retryRemaining=false,individualFallback=false,onSharedBatchComplete,scheduleFallback,onBatchComplete,onTitleComplete}) {
     const seen = new Set();
     const batchesByGroup = groups.map(group=>{
       const ids = [];
@@ -270,15 +298,46 @@
     const windowBounds = {before:now+1};
     if (recentOnly) windowBounds.after = now-LIVE_READER_WINDOW;
     const runGroupBatches = async titleBatches=>{
+      const finishBatch = async batch=>{
+        if (individualFallback || onTitleComplete) {
+          const unresolved = individualFallback ? batch.filter(id=>!qualifies(id,samples.get(id) || [],metadata.get(id))) : [];
+          let cursor = 0;
+          for (const id of batch) {
+            if (individualFallback && !qualifies(id,samples.get(id) || [],metadata.get(id))) {
+              const lookupIds = unresolved.slice(cursor,cursor+4);
+              if (lookupIds[0] === id) {
+                cursor += lookupIds.length;
+                try {
+                  const unavailable = await individualTitleActivities(lookupIds,samples,metadata,windowBounds,ensureActive);
+                  for (const lookupId of lookupIds) {
+                    if (unavailable.has(lookupId)) failed.add(lookupId);
+                    else failed.delete(lookupId);
+                  }
+                } catch (error) {
+                  if (error.code === 'AEON_CANCELLED' || ensureActive?.signal?.aborted) throw error;
+                  for (const lookupId of lookupIds) failed.add(lookupId);
+                }
+              }
+            }
+            await onTitleComplete?.({id,samples,metadata,failed});
+          }
+        }
+        await onBatchComplete?.({batch,samples,metadata,failed});
+      };
       const tier = titleBatches.map(batch=>
-        collect(batch,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks)
+        ({batch,stream:collect(batch,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks)})
       );
-      if (sequential) {
-        for (const stream of tier) while (!(await stream.next()).done) {}
+      if (sequential || individualFallback || onSharedBatchComplete || onBatchComplete || onTitleComplete) {
+        for (const {batch,stream} of tier) {
+          while (!(await stream.next()).done) {}
+          await onSharedBatchComplete?.({batch,samples,metadata,failed});
+          if (scheduleFallback) await scheduleFallback(()=>finishBatch(batch));
+          else await finishBatch(batch);
+        }
       } else {
         while (tier.length) {
-          const stream = tier.shift();
-          if (!(await stream.next()).done) tier.push(stream);
+          const item = tier.shift();
+          if (!(await item.stream.next()).done) tier.push(item);
         }
       }
     };
@@ -351,5 +410,5 @@
     return {mediaId,fanCount,entryCount:entries.length,items};
   }
 
-  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowActivityGroups,relatedManhwa};
+  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowBounds,readingNowActivityGroups,relatedManhwa};
 })();

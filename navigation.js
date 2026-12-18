@@ -366,7 +366,7 @@
       if(!entry.isIntersecting)continue;
       const img=entry.target;
       accentObserver.unobserve(img);
-      const poster=img.closest(':is(.local-feed-results,.updates-grid,.live-zone-grid) .poster');
+      const poster=img.closest(':is(.local-feed-results,.updates-grid,.live-zone-grid,.live-zone-rec-target) .poster');
       if(!poster)continue;
       const source=img.currentSrc;
       void prepareCoverAccent(img,img.dataset.accentTitleId).then(color=>{

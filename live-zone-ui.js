@@ -113,6 +113,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       };
       toggle.onclick = ()=>{
         state.enabled = !state.enabled;
+        if (!state.enabled) void this.cancelReadingNowRun();
         this.saveLiveZone();
         this.renderBottomNav();
         this.scheduleLiveZoneExpiry();
@@ -129,6 +130,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
           feedback.textContent = 'Wait for the current Live Zone request to finish.';
           return;
         }
+        if (this.readingNowRun) await this.cancelReadingNowRun();
         state.busy = true;
         save.disabled = true;
         input.disabled = true;
@@ -168,8 +170,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
         el('h2','section-title',['Live Zone',el('span','aeon-live-zone-experimental','Experimental')]),row,form
       ]));
     },
-    saveLiveZoneResults({trending=this.liveZoneState().trending,updated=this.liveZoneState().updated,oldCompletedIds=this.liveZoneState().oldCompletedIds,recommendations=this.liveZoneState().recommendations} = {}) {
-      const {id,history,catchup,droppedIds} = this.liveZoneState();
+    saveLiveZoneResults(options = {}) {
+      const state = this.liveZoneState();
+      const {id,history,catchup,droppedIds} = state;
+      const {trending=state.readingNowDraft?.displayReady ? state.readingNowDraft : state.trending,
+        updated=state.updated,oldCompletedIds=state.readingNowDraft?.oldCompletedIds ?? state.oldCompletedIds,
+        recommendations=state.recommendations} = options;
       return snapshotStore('readwrite',store=>store.put({id,trending,history,catchup,droppedIds,oldCompletedIds,recommendations,updated},'live-zone'));
     },
     redrawLiveZone() {
@@ -322,11 +328,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       if (moreHistory && !api.hasMoreHistory(state.history)) return;
       const account = state.id;
       if (view === 'list' ? !this.liveZoneListRows().length : !account) return;
-      if (state.busy) {
-        if (!this.readingNowRun || view === 'list') return;
-        await this.cancelReadingNowRun();
-        if (state.busy) return;
-      }
+      if (state.busy || (view === 'list' && this.readingNowRun)) return;
       if (view === 'list') return this.refreshReadingNow();
       const visit = this.route;
       const statusKey = view;
@@ -429,20 +431,32 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
     },
     async refreshReadingNow() {
       const state = this.liveZoneState();
-      const draft = {samples:new Map(),metadata:new Map(),eligibleIds:new Set()};
+      const draft = {samples:new Map(),metadata:new Map(),eligibleIds:new Set(),readyIds:new Set(),
+        hourlyById:new Map(),orderIds:[],displayReady:false,coversReady:false,hourlyComplete:false};
       const controller = new AbortController();
-      const run = {lastResponseAt:Date.now(),committing:false,receivedActivity:false,controller};
+      const run = {lastResponseAt:Date.now(),committing:false,completedTitles:0,controller};
       this.readingNowRun = run;
       const ensureActive = responseReceived=>{
         if (this.readingNowRun !== run || run.committing || this.isReadingNowRunStale(run)) {
           throw Error('Reading now refresh expired');
         }
-        if (responseReceived) run.lastResponseAt = Date.now();
+        if (responseReceived) {
+          run.lastResponseAt = Date.now();
+          if (!run.firstResponse) {
+            run.firstResponse = true;
+            draft.displayReady = true;
+            state.readingNowRevealed = new Set();
+            state.updated.list = Date.now();
+            for (const [tier] of READING_NOW_FILTERS.slice(1)) state.updated['list:'+tier] = state.updated.list;
+            this.showReadingNowDetail('Loading titles and chapters in background');
+            if (this.isLiveZoneCommunityVisible('list')) this.redrawLiveZone();
+            else this.readingNowNeedsSync = true;
+          }
+        }
       };
       ensureActive.signal = controller.signal;
-      state.busy = true;
       state.readingNowDraft = draft;
-      state.readingNowRevealed = new Set();
+      state.readingNowRevealed = null;
       state.statuses.list = '';
       this.readingNowNeedsSync = false;
       if (this.route.type === 'live-zone' && state.view === 'list') {
@@ -453,45 +467,119 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       this.showReadingNowDetail('Waiting for AniList to respond');
       this.updateLiveZoneControls();
       try {
-        const oldCompletedIds = await this.loadLiveZoneCompletedTitles(ensureActive);
-        ensureActive();
-        draft.oldCompletedIds = oldCompletedIds;
-        const {groups,hourlyById,bounds} = await api.readingNowActivityGroups(this.liveZoneListRows().map(row=>row.media.id),ensureActive);
+        const completedTask = this.loadLiveZoneCompletedTitles(ensureActive);
+        run.rows = this.liveZoneListRows();
         const hourlyUpdatedAt = Date.now();
-        Object.assign(draft,{eligibleIds:new Set(groups.flat()),hourlyById,bounds,hourlyReceivedAt:hourlyUpdatedAt});
-        state.updated.list = hourlyUpdatedAt;
-        for (const [tier] of READING_NOW_FILTERS.slice(1)) state.updated['list:'+tier] = hourlyUpdatedAt;
-        state.statuses.list = this.liveZoneUpdatedStatus('list');
-        for (const [tier] of READING_NOW_FILTERS.slice(1)) delete state.statuses['list:'+tier];
-        run.checkpoint = this.saveReadingNowDraft(draft,hourlyUpdatedAt);
-        this.showReadingNowDetail('');
-        this.updateVisibleLiveZoneCommunity('list');
-        const localByMedia = this.activityTitles();
-        const {failed} = await api.titleActivity([groups.flat()],async ({samples,metadata,batch,received,sampled=[]})=>{
-          ensureActive();
-          for (const id of new Set([...batch,...sampled])) {
-            draft.samples.set(id,samples.get(id));
-            if (metadata.has(id)) draft.metadata.set(id,metadata.get(id));
+        draft.hourlyReceivedAt = hourlyUpdatedAt;
+        const pending = [];
+        let hourlyDone = false, hourlyError = null, wake, allowedIds = null;
+        const notify = ()=>{const resolve = wake; wake = null; resolve?.();};
+        const hourlyTask = api.readingNowActivityGroups(run.rows.map(row=>row.media.id),ensureActive,rows=>{
+          for (const [id,score] of rows) {
+            if (allowedIds && !allowedIds.has(id)) continue;
+            draft.eligibleIds.add(id);
+            draft.hourlyById.set(id,score);
+            draft.orderIds.push(id);
+            pending.push(id);
           }
-          if (received) {
-            if (sampled.length) run.receivedActivity = true;
-            if (run.receivedActivity) {
-              run.checkpoint = this.saveReadingNowDraft(draft,hourlyUpdatedAt);
-              await run.checkpoint;
-              ensureActive();
-            }
-            this.updateVisibleLiveZoneCommunity('list');
-          }
-        },{
-          batchSize:READING_NOW_BATCH_SIZE,
-          maxChecks:READING_NOW_MAX_CHECKS,
-          sequential:true,
-          retryRemaining:true,
-          ensureActive,
-          qualifies:(id,rows,media)=>api.summarize(rows,api.finalChapter(media,localByMedia.get(id))).chapter != null
-        });
+          notify();
+          if (run.allowedReady) this.updateVisibleLiveZoneCommunity('list');
+        }).then(()=>{
+          draft.bounds = api.readingNowBounds([...draft.hourlyById.values()]);
+          draft.hourlyComplete = true;
+        },error=>{hourlyError = error;}).finally(()=>{hourlyDone = true; notify();});
+        draft.oldCompletedIds = await completedTask;
         ensureActive();
-        draft.failed = failed;
+        run.rows = this.liveZoneListRows();
+        allowedIds = new Set(run.rows.map(row=>row.media.id));
+        for (const id of draft.eligibleIds) {
+          if (!allowedIds.has(id)) {
+            draft.eligibleIds.delete(id);
+            draft.hourlyById.delete(id);
+          }
+        }
+        draft.orderIds = draft.orderIds.filter(id=>allowedIds.has(id));
+        for (let i=pending.length-1;i>=0;i--) if (!allowedIds.has(pending[i])) pending.splice(i,1);
+        if (draft.hourlyComplete) draft.bounds = api.readingNowBounds([...draft.hourlyById.values()]);
+        run.allowedReady = true;
+        this.updateVisibleLiveZoneCommunity('list');
+        this.showReadingNowDetail('Loading titles and chapters in background');
+        const localByMedia = this.activityTitles();
+        const failed = new Set();
+        const background = [];
+        let releaseFallback;
+        const sharedPhaseDone = new Promise(resolve=>{releaseFallback = resolve;});
+        let fallbackChain = Promise.resolve();
+        const scheduleFallback = work=>{
+          const next = fallbackChain.then(()=>sharedPhaseDone).then(()=>{ensureActive();return work();});
+          fallbackChain = next.catch(()=>{});
+          return next;
+        };
+        try {
+          while (pending.length || !hourlyDone) {
+            while (pending.length < READING_NOW_BATCH_SIZE && !hourlyDone) {
+              await new Promise(resolve=>{wake = resolve;});
+            }
+            ensureActive();
+            if (!pending.length) break;
+            const batchIds = pending.splice(0,READING_NOW_BATCH_SIZE);
+            let resolveShared, rejectShared;
+            const sharedReady = new Promise((resolve,reject)=>{resolveShared = resolve; rejectShared = reject;});
+            const task = api.titleActivity([batchIds],async ({samples,metadata,sampled=[]})=>{
+              ensureActive();
+              for (const id of sampled) {
+                draft.samples.set(id,samples.get(id) || []);
+                if (metadata.has(id)) draft.metadata.set(id,metadata.get(id));
+              }
+              if (sampled.length) this.updateVisibleLiveZoneCommunity('list');
+            },{
+              batchSize:READING_NOW_BATCH_SIZE,maxChecks:READING_NOW_MAX_CHECKS,
+              sequential:true,individualFallback:true,ensureActive,scheduleFallback,
+              qualifies:(id,rows,media)=>api.summarize(rows,api.finalChapter(media,localByMedia.get(id))).chapter != null,
+              onSharedBatchComplete:()=>{
+                ensureActive();
+                if (!draft.coversReady) {
+                  draft.coversReady = true;
+                  this.updateVisibleLiveZoneCommunity('list');
+                }
+                resolveShared();
+              },
+              onTitleComplete:async ({id,samples,metadata,failed:failedIds})=>{
+                ensureActive();
+                draft.samples.set(id,samples.get(id) || []);
+                if (metadata.has(id)) draft.metadata.set(id,metadata.get(id));
+                if (failedIds.has(id)) failed.add(id);
+                draft.readyIds.add(id);
+                run.completedTitles++;
+                if (draft.displayReady) {
+                  this.showReadingNowDetail('Loading chapters in background');
+                  this.updateVisibleLiveZoneCommunity('list');
+                }
+              },
+              onBatchComplete:async ()=>{
+                ensureActive();
+                state.statuses.list = this.liveZoneUpdatedStatus('list');
+                for (const [tier] of READING_NOW_FILTERS.slice(1)) delete state.statuses['list:'+tier];
+                if (draft.displayReady) {
+                  run.checkpoint = this.saveReadingNowDraft(draft,hourlyUpdatedAt);
+                  await run.checkpoint;
+                }
+              }
+            });
+            background.push(task.then(result=>({result}),error=>{rejectShared(error);return {error};}));
+            await sharedReady;
+          }
+          await hourlyTask;
+          if (hourlyError) throw hourlyError;
+        } finally {
+          releaseFallback();
+        }
+        const results = await Promise.all(background);
+        const error = results.find(item=>item.error)?.error;
+        if (error) throw error;
+        if (draft.displayReady) this.updateVisibleLiveZoneCommunity('list');
+        ensureActive();
+        draft.failed = [...failed];
       } catch {
         await this.finishReadingNowRun(run,true);
         return;
@@ -524,8 +612,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       run.controller?.abort();
       const state = this.liveZoneState();
       run.finishPromise = (async ()=>{
-        const keepResults = !interrupted || run.receivedActivity || Boolean(state.readingNowDraft?.eligibleIds?.size);
+        const keepResults = !interrupted || Boolean(run.firstResponse);
         if (keepResults) {
+          const draft = state.readingNowDraft;
+          draft.displayReady = true;
+          if (!draft.bounds) draft.bounds = api.readingNowBounds([...draft.hourlyById.values()]);
+          draft.hourlyComplete = true;
           await run.checkpoint;
           const {trending,updated,oldCompletedIds,saved} = await this.saveReadingNowDraft(state.readingNowDraft);
           Object.assign(state,{trending,updated,oldCompletedIds});
@@ -537,7 +629,6 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
         }
         this.readingNowRun = null;
         state.readingNowDraft = null;
-        state.busy = false;
         if (keepResults) {
           this.updateVisibleLiveZoneCommunity('list');
           this.showReadingNowDetail('');
@@ -559,6 +650,9 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       return !document.hidden && this.route.type === 'live-zone' && !this.route.query && this.liveZone?.view === view;
     },
     pauseReadingNowDisplay() {
+      if (this.route.type === 'title' && this.stack?.at(-2)?.type === 'live-zone' && this.liveZone?.view === 'list') {
+        this.readingNowDetailPaused = true;
+      }
       if (this.readingNowOrder) this.readingNowNeedsSync = true;
       clearTimeout(this.readingNowStepTimer);
       this.readingNowStepTimer = null;
@@ -586,7 +680,10 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       const scrollTop = this.body.scrollTop;
       const ranked = this.liveZoneCommunityState(view);
       if (view === 'list') {
-        this.advanceReadingNowRevealed();
+        if (this.liveZoneState().readingNowRevealed && !this.readingNowDetailPaused) {
+          this.liveZoneState().readingNowRevealed = new Set(ranked.map(row=>row.media.id));
+        }
+        this.readingNowDetailPaused = false;
         const visible = this.readingNowVisibleRows(ranked);
         const previous = [...grid.children].filter(node=>node.matches('[data-live-media-id]'));
         const byId = new Map(previous.map(card=>[Number(card.dataset.liveMediaId),card]));
@@ -634,7 +731,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
     },
     updateLiveZoneControls() {
       const state = this.liveZoneState();
-      const blocked = state.busy && (!this.readingNowRun || state.view === 'list');
+      const blocked = state.busy || (state.view === 'list' && Boolean(this.readingNowRun));
       for (const control of this.body.querySelectorAll('[data-live-control]')) {
         control.disabled = state.restoring || blocked || control.dataset.liveControl === 'unavailable';
       }
@@ -779,22 +876,6 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
     pickNextReadingNowRow(order, presentSet) {
       return order.find(row=>!presentSet.has(row.media.id)) || null;
     },
-    advanceReadingNowRevealed() {
-      const state = this.liveZoneState();
-      if (!state.readingNowRevealed) return;
-      const snapshot = state.readingNowDraft ?? state.trending;
-      const startedAt = snapshot?.hourlyReceivedAt;
-      if (!startedAt) return;
-      const allRanked = this.liveZoneCommunityState('list',-1);
-      if (!allRanked.length) return;
-      const target = Math.min(allRanked.length,Math.floor(Math.max(0,Date.now()-startedAt)/READING_NOW_STEP_MS)+1);
-      while (state.readingNowRevealed.size < target) {
-        const next = this.pickNextReadingNowRow(allRanked,state.readingNowRevealed);
-        if (!next) break;
-        state.readingNowRevealed.add(next.media.id);
-      }
-      if (state.readingNowRevealed.size >= allRanked.length) state.readingNowRevealed = null;
-    },
     readingNowVisibleRows(ranked) {
       const state = this.liveZoneState();
       if (!state.readingNowRevealed) return ranked;
@@ -802,19 +883,24 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
     },
     liveZoneCommunityState(view, tierOverride) {
       const state = this.liveZoneState();
-      const rows = view === 'list' ? this.liveZoneListRows() : this.liveZoneCatchupRows();
-      const snapshot = view === 'list' ? state.readingNowDraft ?? state.trending : state.catchupDraft ?? state.catchup;
+      const rows = view === 'list' ? this.readingNowRun?.rows ?? this.liveZoneListRows() : this.liveZoneCatchupRows();
+      const snapshot = view === 'list' ? (state.readingNowDraft?.displayReady ? state.readingNowDraft : state.trending) : state.catchupDraft ?? state.catchup;
       const ranked = rows.filter(row=>{
         if (view !== 'list') return true;
-        return snapshot?.eligibleIds ? snapshot.eligibleIds.has(row.media.id) : Boolean(snapshot?.samples.has(row.media.id));
+        if (snapshot?.coversReady === false) return false;
+        if (snapshot===state.readingNowDraft && !this.readingNowRun?.allowedReady) return false;
+        if (snapshot?.eligibleIds) return snapshot.eligibleIds.has(row.media.id);
+        return Boolean(snapshot?.samples?.has(row.media.id));
       }).map(row=>({...row,summary:this.liveZoneSummaryFor(snapshot,row)}));
       if (view === 'list') {
         const tier = tierOverride !== undefined ? tierOverride : (this.route.readingNowTier ?? -1);
+        if (tier!==-1 && snapshot?.hourlyComplete === false) return [];
         const score = row=>snapshot?.hourlyById?.get(row.media.id) ?? 0;
+        const order = new Map((snapshot?.orderIds || []).map((id,index)=>[id,index]));
         return ranked
           .map(row=>({...row,activityTier:api.readingNowTier(score(row),snapshot?.bounds)}))
           .filter(row=>tier===-1 || row.activityTier===tier)
-          .sort((a,b)=>score(b)-score(a));
+          .sort((a,b)=>score(b)-score(a) || (order.get(a.media.id) ?? 0)-(order.get(b.media.id) ?? 0));
       }
       return ranked.map(row=>({...row,unread:this.liveZoneUnread(row,row.summary)}))
         .filter(row=>row.unread !== null)
@@ -900,10 +986,10 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       const index = !missing.length ? order.findIndex((row,i)=>byMedia.get(row.media.id)!==cards[i] || !cards[i]) : -1;
       if (!obsolete && !missing.length && index===-1) {
         const state = this.liveZoneState();
-        if (state.readingNowRevealed && (this.route.readingNowTier ?? -1) === -1) state.readingNowRevealed = null;
+        if (state.readingNowRevealed && !this.readingNowRun) state.readingNowRevealed = null;
         this.syncReadingNowHeadings(grid,cards);
         this.readingNowOrder = null;
-        if (!this.liveZone.busy) this.showReadingNowDetail('');
+        if (!this.readingNowRun) this.showReadingNowDetail('');
         this.updateLiveZoneCommunityHint('list',cards.length);
         return;
       }
@@ -1107,15 +1193,12 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       await state.ready;
       this.route.recQuery = '';
       if (state.busy) {
-        if (!this.readingNowRun) {
-          state.statuses.recommendations = 'Wait for current request.';
-          this.redrawLiveZone();
-          return;
-        }
-        await this.cancelReadingNowRun();
-        if (state.busy) return;
+        state.statuses.recommendations = 'Wait for current request.';
+        this.redrawLiveZone();
+        return;
       }
       const cached = this.recommendationCache?.get(target.mediaId);
+      this.animateNextRecommendationTarget = true;
       if (cached) {
         state.recommendations = {...cached,target};
         state.updated.recommendations = cached.updatedAt;
@@ -1131,13 +1214,9 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       await state.ready;
       if (!state.enabled || !target || !api.validId(target.mediaId)) return;
       if (state.busy) {
-        if (!this.readingNowRun) {
-          state.statuses.recommendations = 'Wait for current request.';
-          this.redrawLiveZone();
-          return;
-        }
-        await this.cancelReadingNowRun();
-        if (state.busy) return;
+        state.statuses.recommendations = 'Wait for current request.';
+        this.redrawLiveZone();
+        return;
       }
       const sameTarget = state.recommendations?.target?.mediaId === target.mediaId;
       state.busy = true;
@@ -1325,18 +1404,32 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
         const target = state.recommendations?.target;
         if (target) {
           const targetRow = el('div','activity-follow-row has-title-cover live-zone-rec-target');
-          const canOpen = Boolean(target.localId && titles[target.localId]);
-          const open = button('',()=>{
-            if (canOpen) this.openCard(target.localId,open);
-          },'activity-follow-name has-cover');
-          if (!canOpen) open.disabled = true;
-          if (canOpen) open.append(image(titles[target.localId],'activity-follow-cover'));
-          else {
-            const placeholder = el('span','activity-follow-cover activity-follow-cover-placeholder',icon('Library'));
-            placeholder.setAttribute('aria-hidden','true');
-            open.append(placeholder);
+          let open = target.localId && titles[target.localId] ? this.card(target.localId) : null;
+          if (!open) {
+            open = el('div','cover-card');
+            open.append(el('span','poster live-zone-rec-placeholder',icon('Library')),el('span','book-title',target.name));
           }
-          open.append(el('span','activity-follow-label',[el('span','live-zone-rec-target-kicker','Recommendations for'),el('span','live-zone-rec-target-name',target.name)]),canOpen ? icon('ChevronRight') : null);
+          const cover = open.querySelector('.poster img');
+          if (cover) {
+            const backdrop = el('img','live-zone-rec-backdrop');
+            backdrop.alt = '';
+            backdrop.setAttribute('aria-hidden','true');
+            backdrop.hidden = true;
+            const syncBackdrop = ()=>{
+              const source = cover.currentSrc || cover.src;
+              if (!cover.naturalWidth || !source || backdrop.src === source) return;
+              backdrop.src = source;
+              backdrop.hidden = false;
+            };
+            cover.addEventListener('load',syncBackdrop);
+            syncBackdrop();
+            targetRow.append(backdrop);
+          }
+          const title = open.querySelector('.book-title');
+          open.append(el('span','live-zone-rec-copy',[
+            el('span','live-zone-rec-target-kicker','Recommendations for'),title
+          ]));
+          targetRow.append(open);
           const remove = button('',()=>{
             delete state.recommendations;
             delete state.updated.recommendations;
@@ -1345,8 +1438,13 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
             void this.saveLiveZoneResults().catch(()=>{});
           },'activity-unfollow','X');
           remove.setAttribute('aria-label','Clear selected series');
-          targetRow.append(open,remove);
+          targetRow.append(remove);
           this.body.append(targetRow);
+          if (this.animateNextRecommendationTarget) {
+            this.animateNextRecommendationTarget = false;
+            const motion = animateOwned(open,[{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0)'}],{duration:320,easing:DETAIL_EASING,fill:'both'});
+            motion.onfinish = ()=>motion.cancel();
+          }
         }
       }
 
@@ -1360,9 +1458,14 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
       } else if (view === 'recommendations') {
         const recRows = this.liveZoneRecommendationRows();
         const statusText = this.liveZoneRecommendationsStatus();
-        const recStatus = el('span','small live-zone-rec-toolbar-status',statusText || (recRows.length ? recRows.length+(recRows.length===1 ? ' title' : ' titles') : ''));
-        recStatus.dataset.liveZoneStatus = 'recommendations';
-        recStatus.setAttribute('role','status');
+        const hasTarget = Boolean(state.recommendations?.target);
+        const recStatus = el('span','small live-zone-rec-toolbar-status',hasTarget
+          ? statusText || (recRows.length ? recRows.length+(recRows.length===1 ? ' title' : ' titles') : '')
+          : 'Search for a series');
+        if (hasTarget) {
+          recStatus.dataset.liveZoneStatus = 'recommendations';
+          recStatus.setAttribute('role','status');
+        } else toolbar.classList.add('live-zone-rec-toolbar-empty');
         toolbar.append(recStatus);
       }
       if (view === 'history' && (state.history?.user || state.name)) {
@@ -1399,10 +1502,7 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
         this.animateNextRecommendationGrid = false;
         const rec = state.recommendations;
         const rows = this.liveZoneRecommendationRows();
-        if (!rec?.target) {
-          this.body.append(el('p','summary live-zone-empty','Search for a series or paste an AniList link or ID to see up to 12 recommendations.'));
-          return;
-        }
+        if (!rec?.target) return;
         if (!rows.length) {
           if (!state.busy && !state.restoring && !state.statuses.recommendations) {
             this.body.append(el('p','summary live-zone-empty','No recommendations found.'));
@@ -1427,10 +1527,10 @@ window.AeonInstallLiveZone = function(Preview,{el,button,icon,image,titles,updat
         const hint = el('p','summary live-zone-empty');
         hint.dataset.liveZoneCommunityHint = '';
         if (view === 'list') {
-          this.advanceReadingNowRevealed();
           const initial = this.readingNowVisibleRows(ranked);
           const grid = this.liveZoneGrid(initial,view,state.columns);
           this.readingNowNeedsSync = false;
+          this.readingNowDetailPaused = false;
           this.body.append(hint,grid);
           this.updateLiveZoneCommunityHint(view,initial.length,ranked.length);
           this.fitLiveZoneHistory(grid);
