@@ -317,6 +317,17 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           localStorage.setItem('aeon-recent-pop-min-v1','1');
         }catch{}
       }
+      if(localStorage.getItem('aeon-recent-completed-pop-min-v1')!=='1'){
+        try{
+          const overrides=JSON.parse(localStorage.getItem('aeon-preview-feed-overrides')||'{}');
+          const completed=overrides['5be53571-49c2-404f-8379-c7516fa6e979'];
+          if(completed?.filters && completed.updatedAt==='2026-09-04T05:51:07.337Z' && completed.filters.minPopularity===null){
+            completed.filters.minPopularity=50;
+            localStorage.setItem('aeon-preview-feed-overrides',JSON.stringify(overrides));
+          }
+          localStorage.setItem('aeon-recent-completed-pop-min-v1','1');
+        }catch{}
+      }
       if(localStorage.getItem(STORE)!==null)return;
       const overrides=JSON.parse(localStorage.getItem('aeon-preview-feed-overrides')||'{}');
       localStorage.setItem('aeon-preview-feed-overrides',JSON.stringify({...preset.feeds,...overrides}));

@@ -7,4 +7,5 @@
 - Use only each person's latest valid reading or completion update in the sample. Use the highest chapter reported by five distinct readers. Expire Reading now results locally as their activity ages out. A known final chapter may stand in for a completion update.
 - Rotating Home, Explore, and Library sections use elapsed wall time while offscreen or backgrounded. On return, show the current position without replaying missed rotations. Synchronize cached visible sections before the incoming navigation slide paints. Defer new rotation animations until the navigation transition settles. Opening a title still holds its source rotation for the Details return transition.
 - The loading screen cover pan runs for seven seconds per animation cycle. Startup and dismissal timing are independent.
+- The default Recently Completed feed uses a minimum popularity of 50. Preserve customized feed overrides.
 - Add new shell assets to the service worker precache and change its cache key. Verify JavaScript syntax and exercise shell UI changes in a local mobile-sized browser. Read the child AGENTS.md files before editing the bundled runtime.
