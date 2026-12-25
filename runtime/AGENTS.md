@@ -29,3 +29,7 @@ Owns static files served by the PWA, including icons, manifest assets, and bundl
 ## Child DOX Index
 
 No child AGENTS.md files.
+
+- Keep the existing exact external-ID deduplication and its manual exceptions. Verified MangaBaka redirects may be added only after confirming the surviving ID. On cached catalog reads, reapply existing exact source/alias identity grouping only to duplicate groups; preserve unrelated records and existing saved-ID references. The verified redirects 613910 and 613913 → 613425 are frontend-only.
+
+- Frontend tag overrides are exact-series corrections, applied after deduplication to both fresh and cached catalogs. For MangaBaka 613266 / AniList 220473 (Ddansokareo Watseumnida), Girls Love tag ID 4 has defining weight. Keep its other tags and backend data intact.

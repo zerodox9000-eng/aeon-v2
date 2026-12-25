@@ -143,6 +143,7 @@
 
   const TITLE_BATCH_SIZE = 50;
   const TITLE_SAMPLE_LIMIT = 20;
+  const READING_NOW_SAMPLE_LIMIT = 100;
   const MIN_HOURLY_ACTIVITY = 5;
   const LEGACY_ACTIVITY_BOUNDS = {high:20,low:9};
 
@@ -259,6 +260,85 @@
     }
   }
 
+  // Reading Now only: turn recent public list progress into the existing
+  // consensus input shape. The activity timeline continues to use ListActivity.
+  const readingListFields = 'id userId progress updatedAt status media{id status chapters}';
+  const readingListFilter = 'status_in:[CURRENT,REPEATING,COMPLETED],sort:UPDATED_TIME_DESC';
+  function readingListActivity(row,windowBounds) {
+    const updatedAt = Number(row?.updatedAt);
+    if (!Number.isFinite(updatedAt) || updatedAt >= windowBounds.before ||
+        (windowBounds.after !== undefined && updatedAt <= windowBounds.after)) return null;
+    if (!validId(row?.id) || !validId(row?.userId) || !validId(row?.media?.id)) return null;
+    const progress = Number(row.progress);
+    if (Number.isFinite(progress) && progress > 0) return {
+      id:row.id,userId:row.userId,status:row.status === 'REPEATING' ? 'reread chapter' : 'read chapter',
+      progress:String(progress),createdAt:updatedAt,media:row.media
+    };
+    if (row.status === 'COMPLETED') return {id:row.id,userId:row.userId,status:'completed',progress:null,createdAt:updatedAt,media:row.media};
+    return null;
+  }
+
+  async function* collectReadingList(group,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks) {
+    let batch = group, page = 1, perPage = 50, checks = 0;
+    const prefixById = new Map();
+    while (batch.length) {
+      checks++;
+      const batchIds = new Set(batch);
+      let data;
+      try {
+        data = await request(
+          'query AeonReadingNowList($ids:[Int],$page:Int!,$perPage:Int!){sample:Page(page:$page,perPage:$perPage){pageInfo{hasNextPage} mediaList(mediaId_in:$ids,'+readingListFilter+'){'+readingListFields+'}}}',
+          {ids:batch,page,perPage},1,ensureActive);
+      } catch(error) {
+        if (!error.retryable) throw error;
+        for (const id of batch) failed.add(id);
+        break;
+      }
+      const sample = data?.sample;
+      if (!Array.isArray(sample?.mediaList)) throw Error('Title list progress is unavailable.');
+      const grouped = new Map();
+      let reachedCutoff = false;
+      for (const id of batch) if (!samples.has(id)) samples.set(id,[]);
+      for (const row of sample.mediaList) {
+        const rawId = row?.media?.id;
+        if (batchIds.has(rawId) && validId(row.id)) {
+          if (!prefixById.has(rawId)) prefixById.set(rawId,new Set());
+          prefixById.get(rawId).add(row.id);
+        }
+        if (windowBounds.after !== undefined && row?.updatedAt <= windowBounds.after) reachedCutoff = true;
+        const activity = readingListActivity(row,windowBounds), id = activity?.media.id;
+        if (!activity || !batchIds.has(id)) continue;
+        metadata.set(id,activity.media);
+        if (!grouped.has(id)) grouped.set(id,[]);
+        grouped.get(id).push(activity);
+      }
+      for (const [id,rows] of grouped) samples.set(id,uniqueActivities([...(samples.get(id)||[]),...rows],READING_NOW_SAMPLE_LIMIT));
+      const hasNext = Boolean(sample.pageInfo?.hasNextPage) && !reachedCutoff;
+      if (!hasNext) for (const id of batch) exhausted.add(id);
+      const completed = hasNext ? batch.filter(id=>{
+        const rows = samples.get(id);
+        return rows.length>=READING_NOW_SAMPLE_LIMIT || qualifies(id,rows,metadata.get(id));
+      }) : batch;
+      await onProgress({samples,metadata,batch:completed,received:true,sampled:[...grouped.keys()]});
+      if (completed.length===batch.length || checks>=maxChecks) break;
+      const finished = new Set(completed);
+      // A smaller batch still has a known prefix of already fetched rows.
+      // Choose the largest next coverage with offset no later than that prefix,
+      // minimizing overlap without skipping any known-unfetched rows.
+      batch = batch.filter(id=>!finished.has(id));
+      const prefix = batch.reduce((total,id)=>total+(prefixById.get(id)?.size || 0),0);
+      let bestEnd = -1;
+      for (let size=50;size>=1;size--) {
+        const offset = Math.floor(prefix/size)*size, end = offset+size;
+        if (end > bestEnd) {
+          bestEnd = end; perPage = size; page = offset/size+1;
+        }
+      }
+      if(page>100){for(const id of batch)failed.add(id);break;}
+      yield;
+    }
+  }
+
   async function individualTitleActivities(ids, samples, metadata, windowBounds, ensureActive) {
     const recentOnly = windowBounds.after !== undefined;
     const declarations = ids.map((_,i)=>'$id'+i+':Int!');
@@ -282,7 +362,8 @@
     return unavailable;
   }
 
-  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive,batchSize=TITLE_BATCH_SIZE,maxChecks=Infinity,sequential=false,retryRemaining=false,individualFallback=false,onSharedBatchComplete,scheduleFallback,onBatchComplete,onTitleComplete}) {
+  async function titleActivity(groups,onProgress,{recentOnly=true,qualifies,ensureActive,batchSize=TITLE_BATCH_SIZE,maxChecks=Infinity,sequential=false,retryRemaining=false,individualFallback=false,onSharedBatchComplete,scheduleFallback,onBatchComplete,onTitleComplete,chapterSource="activities"}) {
+    const useIndividualFallback = chapterSource !== "mediaList" && individualFallback;
     const seen = new Set();
     const batchesByGroup = groups.map(group=>{
       const ids = [];
@@ -299,11 +380,11 @@
     if (recentOnly) windowBounds.after = now-LIVE_READER_WINDOW;
     const runGroupBatches = async titleBatches=>{
       const finishBatch = async batch=>{
-        if (individualFallback || onTitleComplete) {
-          const unresolved = individualFallback ? batch.filter(id=>!qualifies(id,samples.get(id) || [],metadata.get(id))) : [];
+        if (useIndividualFallback || onTitleComplete) {
+          const unresolved = useIndividualFallback ? batch.filter(id=>!qualifies(id,samples.get(id) || [],metadata.get(id))) : [];
           let cursor = 0;
           for (const id of batch) {
-            if (individualFallback && !qualifies(id,samples.get(id) || [],metadata.get(id))) {
+            if (useIndividualFallback && !qualifies(id,samples.get(id) || [],metadata.get(id))) {
               const lookupIds = unresolved.slice(cursor,cursor+4);
               if (lookupIds[0] === id) {
                 cursor += lookupIds.length;
@@ -325,9 +406,9 @@
         await onBatchComplete?.({batch,samples,metadata,failed});
       };
       const tier = titleBatches.map(batch=>
-        ({batch,stream:collect(batch,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks)})
+        ({batch,stream:(chapterSource === "mediaList" ? collectReadingList : collect)(batch,samples,metadata,failed,exhausted,onProgress,windowBounds,qualifies,ensureActive,maxChecks)})
       );
-      if (sequential || individualFallback || onSharedBatchComplete || onBatchComplete || onTitleComplete) {
+      if (sequential || useIndividualFallback || onSharedBatchComplete || onBatchComplete || onTitleComplete) {
         for (const {batch,stream} of tier) {
           while (!(await stream.next()).done) {}
           await onSharedBatchComplete?.({batch,samples,metadata,failed});
@@ -410,5 +491,5 @@
     return {mediaId,fanCount,entryCount:entries.length,items};
   }
 
-  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowBounds,readingNowActivityGroups,relatedManhwa};
+  window.AeonLiveZone = {RECENT_HISTORY_LIMIT,TITLE_BATCH_SIZE,TITLE_SAMPLE_LIMIT,READING_NOW_SAMPLE_LIMIT,validId,chapterFor,finalChapter,summarize,history,hasMoreHistory,droppedTitles,oldCompletedTitles,completionCutoff,isOldCatalogCompletion,titleActivity,readingNowTier,readingNowBounds,readingNowActivityGroups,relatedManhwa};
 })();

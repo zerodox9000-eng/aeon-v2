@@ -28,6 +28,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   const layoutClocks=new Map();
   const layoutPreparations=new Map();
   const visibleLayoutFrames=new WeakMap();
+  const backgroundLayoutFrames=new Map();
+  const rotationLookAhead=5;
+  let backgroundCursor=0;
   const loadedAt=Date.now();
   let elapsedBeforeLoad=0,saveQueued=false;
   try{
@@ -60,7 +63,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
     const staggeredInterval=interval+((hash%9)-4)*140;
     const phase=Math.floor(hash/9)%1200;
     if(!layoutClocks.has(key)){
-      layoutClocks.set(key,{key,position:0,nextAt:staggeredInterval+phase,interval:staggeredInterval,step,staggered:true});
+      layoutClocks.set(key,{key,position:0,initialPositionFraction:Math.random(),nextAt:Math.max(1,Math.floor(Math.random()*staggeredInterval)),interval:staggeredInterval,step,staggered:true});
       queueClockSave();
     }
     const clock=layoutClocks.get(key);
@@ -74,13 +77,20 @@ window.AeonInstallLayouts = function(Preview, helpers) {
     if(!Number.isFinite(clock.step))clock.step=step;
     return clock;
   }
+  function initializeRotation(clock,count){
+    if(!Number.isFinite(clock.initialPositionFraction))return;
+    clock.position=Math.floor(clock.initialPositionFraction*Math.max(1,count));
+    delete clock.initialPositionFraction;queueClockSave();
+  }
   function rotationSnapshot(clock,count,now=rotationTime()) {
+    initializeRotation(clock,count);
     const interval=clock.interval||rotationInterval,step=clock.step||1;
     if(clock.detailPause)return {position:clock.detailPause.position%Math.max(1,count),remaining:clock.detailPause.remaining};
     const steps=Math.max(0,1+Math.floor((now-clock.nextAt)/interval));
     return {position:(clock.position+steps*step)%Math.max(1,count),remaining:Math.max(0,clock.nextAt+steps*interval-now)};
   }
   function advanceRotationClock(clock,count,now=rotationTime()) {
+    initializeRotation(clock,count);
     const interval=clock.interval||rotationInterval,step=clock.step||1,limit=Math.max(1,count);
     if(clock.detailPause)return {position:clock.detailPause.position%limit,remaining:clock.detailPause.remaining};
     const steps=Math.max(0,1+Math.floor((now-clock.nextAt)/interval));
@@ -106,10 +116,38 @@ window.AeonInstallLayouts = function(Preview, helpers) {
   function visibleMountPosition(clock,count,surface) {
     return advanceRotationClock(clock,count).position;
   }
-  function rememberVisibleFrame(surface,frame,sync) {
+  function rememberVisibleFrame(surface,frame,sync,warm) {
     if(!visibleLayoutFrames.has(surface))visibleLayoutFrames.set(surface,new Map());
     visibleLayoutFrames.get(surface).set(frame,sync);
+    if(warm)backgroundLayoutFrames.set(frame,{surface,sync,warm});
   }
+  function warmRotation(pool,position,step=1,background=false,includeCurrent=false){
+    if(!pool.length)return;
+    const ids=new Set();
+    if(includeCurrent)ids.add(pool[position%pool.length]);
+    for(let n=1;n<=rotationLookAhead;n++)ids.add(pool[(position+n*step)%pool.length]);
+    ids.add(pool[(position+pool.length-1)%pool.length]);
+    for(const id of ids)if(id)warmCover?.(id,2,background?'background':'low');
+  }
+  // Timers are virtual while the page is hidden: no per-frame motion or
+  // offscreen animation loops. Idle slices update a few hidden layout DOMs
+  // and warm the exact future positions. Final sync runs before tab paint.
+  function prepareHiddenLayouts(deadline){
+    if(document.hidden)return;
+    for(const [frame] of backgroundLayoutFrames)if(!frame.isConnected)backgroundLayoutFrames.delete(frame);
+    const frames=[...backgroundLayoutFrames.entries()].filter(([frame,entry])=>entry.surface.hidden&&frame.isConnected);
+    if(!frames.length)return;
+    for(let i=0;i<Math.min(2,frames.length);i++){
+      if(i&&deadline?.timeRemaining&&deadline.timeRemaining()<3)break;
+      const [,entry]=frames[backgroundCursor++%frames.length];
+      entry.sync();entry.warm(true);
+    }
+  }
+  setInterval(()=>{
+    if(document.hidden)return;
+    if(typeof requestIdleCallback==='function')requestIdleCallback(prepareHiddenLayouts,{timeout:1200});
+    else setTimeout(prepareHiddenLayouts,0);
+  },1600);
   function markRotationVisible(clock,position,count,force=false,title=position) {
     clock.visiblePosition=position;
     clock.visibleTitle=title;
@@ -274,7 +312,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       if(!frames)return;
       for(const [frame,sync] of frames){
         if(!this.body.contains(frame)){frames.delete(frame);continue;}
-        if(!outsideSurface(frame,this.body))sync();
+        if(!outsideSurface(frame,this.body)){sync();backgroundLayoutFrames.get(frame)?.warm(false);}
       }
     },
     pauseLayoutClockForDetail(card) {
@@ -810,7 +848,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       else if(section.rowDesign==='cover-fan'&&shown.length)block.append(this.coverFanLayout(shown,key));
       else if(ROW_DESIGNS.some(([design])=>design===section.rowDesign&&design!=='static')&&shown.length)block.append(this.dynamicLayoutRow(shown,section.rowDesign,key,rank));
       else block.append(this.rail(shown,key,rank?ids:[],shown.length));
-      if(!ids.length)block.append(el('p','small empty-feed',this.englishOnly?'No official English releases in this feed.':'This feed is empty.'));
+      if(!ids.length)block.append(el('p','small empty-feed',this.feedSnapshotPending(feed.id)?'Restoring feed…':this.englishOnly?'No official English releases in this feed.':'This feed is empty.'));
       return block;
     },
     layoutPage(page) {
@@ -934,9 +972,15 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       const startingPosition=autoEnabled()?visibleMountPosition(clock,positions,surface):clock.position%positions;
       let round=Math.floor(startingPosition/width);
       const titleAt=entry=>entry.ids[round%entry.ids.length];
-      const warmNextRound=()=>{
-        if(positions<2||page<0)return;
-        for(const entry of entries.slice(page*pageSize,(page+1)*pageSize))if(entry.ids.length)warmCover?.(entry.ids[(round+1)%entry.ids.length],2);
+      const warmNextRound=(background=false)=>{
+        if(positions<2||page<0||!autoEnabled())return;
+        const start=rotationSnapshot(clock,positions).position;
+        const ids=new Set();
+        for(let n=0;n<=rotationLookAhead;n++){
+          const position=(start+n)%positions,entry=cycle[position%width];
+          if(entry?.ids.length)ids.add(entry.ids[Math.floor(position/width)%entry.ids.length]);
+        }
+        for(const id of ids)warmCover?.(id,2,background?'background':'low');
       };
       let active,visible=false,timer,list,page=-1,pageMotion;
       const choices=new Map();
@@ -961,7 +1005,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         viewport.append(list);
         if(outgoing&&animate)pageMotion=transitionWindowRows(outgoing,list,()=>{
           pageMotion=null;
-          if(visible&&autoEnabled()){markRotationVisible(clock,shownPosition(),positions,true,visibleTitle());schedule();}
+          if(visible&&autoEnabled()){markRotationVisible(clock,shownPosition(),positions,false,visibleTitle());schedule();}
         });
         else outgoing?.remove();
       };
@@ -1049,7 +1093,10 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         const {position}=advanceRotationClock(clock,positions);
         if(position!==shownPosition())showPosition(position,false);
       };
-      if(positions>1&&autoEnabled())observer.observe(frame);
+      if(positions>1&&autoEnabled()){
+        rememberVisibleFrame(surface,frame,syncPosition,warmNextRound);
+        observer.observe(frame);
+      }
       return frame;
     },
     dynamicLayoutRow(ids,design,key,showRank=false) {
@@ -1065,12 +1112,17 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(design==='spotlight')return [pool[0],...Array.from({length:width-1},(_,i)=>pool[1+(position+i)%(pool.length-1)])];
         return Array.from({length:width},(_,i)=>pool[(position+i)%pool.length]);
       };
-      const warmUpcoming=()=>{
+      const warmUpcoming=(background=false)=>{
         if(pool.length<=width)return;
-        const next=(position+step)%pool.length;
-        if(design==='spotlight'){
-          for(let offset=0;offset<width-1;offset++)warmCover?.(pool[1+(next+offset)%(pool.length-1)],2);
-        }else for(let offset=0;offset<width;offset++)warmCover?.(pool[(next+offset)%pool.length],2);
+        const current=rotationSnapshot(clock,pool.length).position,ids=new Set();
+        for(let round=0;round<=rotationLookAhead;round++){
+          const next=(current+round*step)%pool.length;
+          if(design==='spotlight'){
+            ids.add(pool[0]);
+            for(let offset=0;offset<width-1;offset++)ids.add(pool[1+(next+offset)%(pool.length-1)]);
+          }else for(let offset=0;offset<width;offset++)ids.add(pool[(next+offset)%pool.length]);
+        }
+        for(const id of [...ids].slice(0,12))warmCover?.(id,2,background?'background':'low');
       };
       const draw=animate=>{
         const before=animate?this.resultPoses(rail):null;
@@ -1112,7 +1164,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         }
         visible=inView;schedule();
       });
-      draw(false);visibility.observe(rail);
+      draw(false);rememberVisibleFrame(surface,rail,syncPosition,warmUpcoming);visibility.observe(rail);
       return rail;
     },
     feedPairLayout(feedIds) {
@@ -1145,11 +1197,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       const clock=layoutClock('cover-window:'+key);
       const covers=adjacentCovers(feature,pool.length,position=>this.card(pool[position]));
       let index=visibleMountPosition(clock,pool.length,surface),shownPage=-1,timer,visible=false,list,pageMotion;
-      const warmNeighborhood=()=>{
-        covers.warm(index);
-        warmCover?.(pool[(index+1)%pool.length],2);
-        warmCover?.(pool[(index+2)%pool.length],2);
-        warmCover?.(pool[(index+pool.length-2)%pool.length],2);
+      const warmNeighborhood=(background=false)=>{
+        if(!background)covers.warm(index);
+        warmRotation(pool,rotationSnapshot(clock,pool.length).position,1,background,true);
       };
       const schedule=(retry=false)=>{
         clearTimeout(timer);
@@ -1187,7 +1237,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           viewport.append(list);
           if(outgoing&&animate)pageMotion=transitionWindowRows(outgoing,list,()=>{
             pageMotion=null;
-            if(visible){markRotationVisible(clock,index,pool.length,true,pool[index]);schedule();}
+            if(visible){markRotationVisible(clock,index,pool.length,false,pool[index]);schedule();}
           });
           else outgoing?.remove();
         }
@@ -1235,6 +1285,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         const {position}=advanceRotationClock(clock,pool.length);
         if(position!==index)show(position,false,false);
       };
+      rememberVisibleFrame(surface,frame,syncPosition,warmNeighborhood);
       observer.observe(frame);
       return frame;
     },
@@ -1294,11 +1345,9 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         return slide;
       };
       const covers=adjacentCovers(viewport,pageCount,getSlide);
-      const warmNeighborhood=()=>{
-        covers.warm(index);
-        warmCover?.(pool[(index+1)%pageCount],2);
-        warmCover?.(pool[(index+2)%pageCount],2);
-        warmCover?.(pool[(index+pageCount-2)%pageCount],2);
+      const warmNeighborhood=(background=false)=>{
+        if(!background)covers.warm(index);
+        warmRotation(pool,rotationSnapshot(clock,pageCount).position,1,background,true);
       };
       const fitSlide=()=>{
         const slide=viewport.querySelector('.feed-showcase-slide:not(.is-leaving,.is-cover-ahead)');
@@ -1482,6 +1531,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         nextAt=clock.nextAt;
         if(position!==index)moveTo(position,1,false);
       };
+      rememberVisibleFrame(surface,carousel,syncPosition,warmNeighborhood);
       resize.observe(viewport);
       visibility.observe(carousel);
       return carousel;
@@ -1503,11 +1553,8 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       let index=visibleMountPosition(clock,ids.length,surface),lead,timer,progressMotion,waitingCover,waitingCoverTimer,visible=false,moving=false,openAfterTurn=false,swipedAt=-Infinity,touch;
       let artworkTimer=null;
       const at=offset=>ids[((index+offset)%ids.length+ids.length)%ids.length];
-      const warmBeyond=()=>{
-        warmCover?.(at(1),2);
-        warmCover?.(at(-1),2);
-        warmCover?.(at(-2),2);
-        warmCover?.(at(2),2);
+      const warmBeyond=(background=false)=>{
+        warmRotation(ids,rotationSnapshot(clock,ids.length).position,1,background,true);
       };
       const usable=()=>panel.isConnected&&visible&&!document.hidden&&this.body===surface&&!this.navigationTransition&&!this.sharedFlight&&!clock.detailPause;
       const pose=slot=>({
@@ -1519,7 +1566,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         if(card!==lead||moving||artworkTimer!==null||!panel.isConnected)return;
         const img=card.querySelector('img'),src=img?.currentSrc;
         if(!img?.naturalWidth||!src||backdrop.lastElementChild?.dataset.src===src)return;
-        swapFeedArtwork(backdrop,src,{className:'cover-fan-art'});
+        swapFeedArtwork(backdrop,src,{className:'cover-fan-art',animate:!surface.hidden&&!this.navigationTransition});
         void prepareCoverAccent(img,Number(card.dataset.titleId)).then(color=>{
           if(color&&card===lead&&!moving&&artworkTimer===null)panel.style.setProperty('--showcase-accent',color);
         });
@@ -1563,14 +1610,14 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           if(!visible||moving)return;
           if(!usable()){timer=setTimeout(advance,180);return;}
           if(rotationTime()<clock.nextAt){schedule();return;}
-          if(rotationTime()-clock.nextAt<clock.interval){turn(1);return;}
           const {position}=advanceRotationClock(clock,ids.length);
+          if(position===(index+1)%ids.length){turn(1,false);return;}
           if(position!==index){index=position;draw();}
           schedule();
         };
         timer=setTimeout(advance,remaining);
       };
-      const turn=direction=>{
+      const turn=(direction,manual=true)=>{
         if(moving||waitingCover||ids.length<2)return;
         const nextLead=stage.querySelector('[data-spotlight-slot="'+direction+'"]');
         const image=nextLead?.querySelector('img');
@@ -1580,15 +1627,16 @@ window.AeonInstallLayouts = function(Preview, helpers) {
           const ready=()=>{
             if(waitingCover!==pending||!image.naturalWidth)return;
             clearTimeout(waitingCoverTimer);image.removeEventListener('load',ready);waitingCover=null;
-            if(this.navigationTransition){schedule();return;}
-            turn(direction);
+            if(this.navigationTransition||!visible){schedule();return;}
+            if(!manual&&rotationSnapshot(clock,ids.length).position!==(index+direction+ids.length)%ids.length){syncPosition();schedule();return;}
+            turn(direction,manual);
           };
           pending.ready=ready;
           image.addEventListener('load',ready);
           waitingCoverTimer=setTimeout(()=>{
             if(waitingCover!==pending)return;
             image.removeEventListener('load',ready);waitingCover=null;
-            if(visible&&!clock.detailPause){clock.nextAt=rotationTime()+clock.interval;schedule();}
+            if(visible&&!clock.detailPause){syncPosition();schedule();}
           },12000);
           return;
         }
@@ -1630,7 +1678,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
               artworkTimer=null;
               syncArtwork(lead);
             },120);
-            markRotationVisible(clock,index,ids.length,true,at(0));
+            markRotationVisible(clock,index,ids.length,manual,at(0));
             schedule();
             if(openAfterTurn){
               openAfterTurn=false;
@@ -1696,10 +1744,12 @@ window.AeonInstallLayouts = function(Preview, helpers) {
         schedule();
       });
       const syncPosition=()=>{
-        if(moving||waitingCover)return;
+        if(moving)return;
+        if(waitingCover){clearTimeout(waitingCoverTimer);waitingCover.image.removeEventListener('load',waitingCover.ready);waitingCover=null;}
         const {position}=advanceRotationClock(clock,ids.length);
         if(position!==index){index=position;draw();}
       };
+      rememberVisibleFrame(surface,panel,syncPosition,warmBeyond);
       observer.observe(panel);
       return panel;
     },
@@ -2225,7 +2275,7 @@ window.AeonInstallLayouts = function(Preview, helpers) {
       container.append(el('div','feed-page-toolbar',[search,controls]));
       const results=el('div','local-feed-results'),cards=new Map();container.append(results);let lastIds;
       const apply=(motion=true)=>{
-        this.route.feedQuery=input.value;clear.hidden=!input.value;const words=input.value.toLowerCase().trim().split(/\s+/).filter(Boolean),base=this.matched(feed.ids||[]),ids=base.filter(id=>words.every(word=>titles[id].name.toLowerCase().includes(word))),signature=ids.join('|');this.writeHistory();if(signature===lastIds)return;
+        this.route.feedQuery=input.value;clear.hidden=!input.value;const base=this.matched(feed.ids||[]),ids=this.searchTitleIds(base,input.value),signature=ids.join('|');this.writeHistory();if(signature===lastIds)return;
         const before=this.resultPoses(results);if(lastIds!==undefined)this.route.limit=60;lastIds=signature;results.replaceChildren();results.append(el('p','summary local-feed-count',ids.length.toLocaleString()+' titles'+(!isCollection?' · '+this.sortLabel(feed):'')));
         const grid=el('div','title-grid');grid.style.setProperty('--columns',this.feedColumns);
         const make=index=>{const id=ids[index];let card=cards.get(id);if(!card){const rank=isCollection?feed.showRank:feed.showRank!==false;card=this.card(id,rank?base.indexOf(id)+1:undefined);cards.set(id,card);}return card;};

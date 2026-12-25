@@ -5,12 +5,10 @@
   const knownTitles=new Map();
   const warmRequests=new Map();
   const standard=(width,height)=>width>=160&&height>=216;
-  const sourceTimeout=2500;
-  // Keep a failed source out of rotation long enough to try the next quality
-  // and reach MangaBaka's own catalog cover. A shorter cooldown expires while
-  // the next 2.5s request is still pending, causing the first broken URL to
-  // jump back ahead of the fallback forever.
-  const failedSourceCooldown=sourceTimeout*5;
+  const sourceTimeout=12000;
+  const hedgeDelay=1000, maxNetworkLoads=8, maxCachedCovers=600;
+  // Hard failures cool down; transient failures get a short retry delay.
+  const failedSourceCooldown=12500;
   const cdnMode=()=>window.AEON_CDN_COVERS_MODE===true;
   function original(value){
     try{
@@ -111,7 +109,139 @@
     }
     return session;
   }
-  function sourceFor(value){return value||null;}
+  const coverAssets=new Map(), objectSources=new Map(), networkQueue=[];
+  let networkActive=0, cachedWrites=0, cachePromise;
+  const openCache=()=>cachePromise ||= Promise.resolve().then(()=>globalThis.caches?.open('aeon-v2-cover-images-v1')).catch(()=>null);
+  function sourceFor(value){return objectSources.get(value)||value||null;}
+  function selectAsset(source,blob,width,height){
+    const existing=coverAssets.get(source);
+    if(existing)return existing;
+    const url=URL.createObjectURL(blob),asset={url,source,width,height};
+    coverAssets.set(source,asset);objectSources.set(url,source);
+    // The disk cache owns persistence; keep only a bounded working set of
+    // decoded image URLs, and never revoke a URL still used by a DOM image.
+    if(coverAssets.size>maxCachedCovers){
+      const inUse=new Set([...document.images].map(image=>image.currentSrc||image.src));
+      for(const [key,item] of coverAssets){
+        if(coverAssets.size<=maxCachedCovers)break;
+        if(item===asset||inUse.has(item.url))continue;
+        coverAssets.delete(key);objectSources.delete(item.url);URL.revokeObjectURL(item.url);
+      }
+    }
+    return asset;
+  }
+  async function decodeCover(source,blob){
+    const bitmap=await createImageBitmap(blob);
+    try{return selectAsset(source,blob,bitmap.width,bitmap.height);}
+    finally{bitmap.close();}
+  }
+  const validAsset=(asset,session)=>standard(asset.width,asset.height)||asset.source===session.defaultSource;
+  async function localAsset(source){
+    const memory=coverAssets.get(source);
+    if(memory)return memory;
+    const cache=await openCache();if(!cache)return null;
+    try{
+      const response=await cache.match(source);if(!response)return null;
+      return await decodeCover(source,await response.blob());
+    }catch{void cache.delete(source).catch(()=>{});return null;}
+  }
+  async function persistAsset(source,blob){
+    const cache=await openCache();if(!cache)return;
+    try{
+      await cache.put(source,new Response(blob,{headers:{'Content-Type':blob.type||'image/jpeg'}}));
+      if(++cachedWrites%25===0){
+        const keys=await cache.keys();
+        await Promise.all(keys.slice(0,Math.max(0,keys.length-maxCachedCovers)).map(key=>cache.delete(key)));
+      }
+    }catch{} // A full/disabled browser cache must not block a good cover.
+  }
+  function pumpNetwork(){
+    while(networkActive<maxNetworkLoads&&networkQueue.length){
+      const high=networkQueue.findIndex(job=>job.session.priority==='high');
+      // Reserve half the slots for newly visible images.
+      if(high<0&&networkActive>=Math.ceil(maxNetworkLoads/2))return;
+      const job=networkQueue.splice(high<0?0:high,1)[0];
+      if(job.signal.aborted){job.reject(new DOMException('Cancelled','AbortError'));continue;}
+      networkActive++;
+      void job.run().then(job.resolve,job.reject).finally(()=>{networkActive--;pumpNetwork();});
+    }
+  }
+  function queuedFetch(session,source,signal){
+    return new Promise((resolve,reject)=>{
+      const run=async()=>{
+        const controller=new AbortController();
+        const abort=()=>controller.abort();
+        signal.addEventListener('abort',abort,{once:true});
+        if(signal.aborted)controller.abort();
+        const timer=setTimeout(()=>controller.abort(),sourceTimeout);
+        try{
+          const response=await fetch(source,{signal:controller.signal,mode:'cors',cache:'default',priority:session.priority});
+          if(!response.ok)throw Object.assign(Error('Cover HTTP '+response.status),{permanent:[404,410].includes(response.status)});
+          const blob=await response.blob(),asset=await decodeCover(source,blob);
+          if(!validAsset(asset,session))throw Object.assign(Error('Invalid cover dimensions'),{permanent:true});
+          if(!controller.signal.aborted)void persistAsset(source,blob);
+          return asset;
+        }finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
+      };
+      networkQueue.push({session,run,signal,resolve,reject});pumpNetwork();
+    });
+  }
+  async function resolveCDNCover(title,session){
+    // Check the actual image cache before starting CDN work. A successful
+    // lower-density fallback is also reused instead of downloading again.
+    const ordered=session.good?[session.good,...session.sources.filter(source=>source!==session.good)]:session.sources;
+    for(const source of ordered){
+      const asset=await localAsset(source);
+      if(asset&&validAsset(asset,session)){remember(title.id,source,session.density);return asset.url;}
+    }
+    if(!ordered.length)throw Object.assign(Error('No cover source'),{permanent:true});
+    const candidates=ordered.filter(source=>!session.bad.has(source)||session.bad.get(source)<=Date.now());
+    // A recent transient failure is not proof an image is unavailable.
+    if(!candidates.length)throw Error('Cover retry pending');
+    return new Promise((resolve,reject)=>{
+      let cursor=0,active=0,settled=false,timer,transient=false;
+      const controllers=new Set();
+      function finish(error,asset){
+        if(settled)return;settled=true;clearTimeout(timer);
+        for(const controller of controllers)controller.abort();
+        if(asset){remember(title.id,asset.source,session.density);resolve(asset.url);}
+        else reject(error);
+      }
+      function start(){
+        if(settled)return;
+        if(cursor>=candidates.length){
+          if(!active)finish(Object.assign(Error('Cover sources exhausted'),{permanent:!transient}));
+          return;
+        }
+        if(active>=2)return;
+        const source=candidates[cursor++],controller=new AbortController();
+        controllers.add(controller);active++;
+        queuedFetch(session,source,controller.signal).then(asset=>{
+          if(!settled)finish(null,asset);
+        },error=>{
+          if(settled)return;
+          transient ||= !error.permanent;
+          session.bad.set(source,Date.now()+(error.permanent?failedSourceCooldown:1000));
+          if(session.good===source)session.good=null;
+        }).finally(()=>{
+          controllers.delete(controller);active--;
+          if(!settled){clearTimeout(timer);start();schedule();}
+        });
+        schedule();
+      }
+      function schedule(){
+        clearTimeout(timer);
+        if(!settled&&active<2&&cursor<candidates.length)timer=setTimeout(start,hedgeDelay);
+      }
+      start();
+    });
+  }
+  function loadCDN(title,session,priority){
+    if(priority==='high')session.priority='high';
+    else session.priority ||= 'low';
+    if(!session.pending)session.pending=resolveCDNCover(title,session).finally(()=>{session.pending=null;});
+    return session.pending;
+  }
   function nextCandidate(session){
     const now=Date.now();
     for(const [source,until] of session.bad)if(until<=now)session.bad.delete(source);
@@ -160,18 +290,16 @@
     return false;
   }
   window.AeonCoverStore={
-    load(title,image,density){
-      if(!cdnMode()){
-        const session=getSession(title,image,density),url=nextCandidate(session);
-        return url?Promise.resolve(url):Promise.reject(Error('Cover load failed'));
-      }
-      const session=getSession(title,image,density),url=nextCandidate(session);
+    load(title,image,density,priority='low'){
+      const session=getSession(title,image,density);
+      if(cdnMode())return loadCDN(title,session,priority);
+      const url=nextCandidate(session);
       return url?Promise.resolve(url):Promise.reject(Error('Cover load failed'));
     },
     warm(title,density=2,priority='low'){
       if(!title)return Promise.resolve(false);
       const session=getSession(title,null,density);
-      return warmSession(title,session,priority);
+      return cdnMode()?loadCDN(title,session,priority).then(()=>true,()=>false):warmSession(title,session,priority);
     },
     register(title){knownTitles.set(title.id,title);},
     isDefaultFallback(id,value,density){
