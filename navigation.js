@@ -218,6 +218,7 @@
   const coverLoads = new Map();
   const coverOwners = new WeakMap();
   const surfaceCoverObservers = new Map();
+  const surfaceVisibleCoverObservers = new Map();
   const startupCoverBudget=new WeakMap();
   function coverInLoadBand(img,surface=img.closest('.surface')) {
     const image=img.getBoundingClientRect();
@@ -257,41 +258,73 @@
 
   const coverIntersection = entries => {
     for (const observed of entries) {
-      const load = coverLoads.get(observed.target);
+      const img=observed.target,load=coverLoads.get(img);
       if (!load) continue;
-      const entering = observed.isIntersecting && !load.near;
-      load.near = observed.isIntersecting;
-      if (load.near && (load.state === 'waiting' || (entering && load.state === 'failed'))) {
-        if (entering) load.round = 0;
+      const wasNear=load.near,entering=observed.isIntersecting&&!wasNear;
+      load.near=observed.isIntersecting;
+      if(!load.near&&wasNear&&window.AeonCoverStore.cdnMode?.()){
+        load.visible=false;
+        load.suspend();
+      }else if(load.near&&(load.state==='waiting'||(entering&&load.state==='failed'))){
+        if(entering)load.round=0;
         load.start();
       }
     }
   };
+  // A second, exact viewport observer is independent of the prefetch band.
+  // It promotes an already-pending thumbnail as soon as the user sees it.
+  const coverVisibility = entries => {
+    for(const observed of entries){
+      const img=observed.target,load=coverLoads.get(img);
+      if(!load)continue;
+      const entering=observed.isIntersecting&&!load.visible;
+      load.visible=observed.isIntersecting;
+      if(!window.AeonCoverStore.cdnMode?.()||load.state==='loaded')continue;
+      if(load.visible){
+        load.near=true;
+        if(load.state==='loading'){
+          img.fetchPriority='high';
+          window.AeonCoverStore.setPriority?.(load.titleId,img,load.quality,'high');
+        }else if(load.state==='waiting'||(entering&&load.state==='failed')){
+          load.round=0;load.start();
+        }
+      }else if(load.state==='loading'){
+        img.fetchPriority='low';
+        window.AeonCoverStore.setPriority?.(load.titleId,img,load.quality,'low');
+      }
+    }
+  };
   const coverObserver = new IntersectionObserver(coverIntersection, {rootMargin:'1100px 700px'});
+  const coverVisibleObserver = new IntersectionObserver(coverVisibility);
   function observeCover(img) {
     const load=coverOwners.get(img);
     if(!load||!img.isConnected)return;
     coverLoads.set(img,load);
     const surface=img.closest('.surface');
-    let observer=coverObserver;
+    let observer=coverObserver,visibleObserver=coverVisibleObserver;
     if(surface){
       if(!surfaceCoverObservers.has(surface))surfaceCoverObservers.set(surface,new IntersectionObserver(coverIntersection,{root:surface,rootMargin:'1100px 700px'}));
-      observer=surfaceCoverObservers.get(surface);
+      if(!surfaceVisibleCoverObservers.has(surface))surfaceVisibleCoverObservers.set(surface,new IntersectionObserver(coverVisibility,{root:surface}));
+      observer=surfaceCoverObservers.get(surface);visibleObserver=surfaceVisibleCoverObservers.get(surface);
     }
     if(load.observer!==observer)load.observer?.unobserve(img);
-    load.observer=observer;
-    load.near=coverInLoadBand(img,surface);
-    observer.observe(img);
+    if(load.visibleObserver!==visibleObserver)load.visibleObserver?.unobserve(img);
+    load.observer=observer;load.visibleObserver=visibleObserver;
+    load.near=coverInLoadBand(img,surface);load.visible=coverIsVisible(img);
+    observer.observe(img);visibleObserver.observe(img);
+    if(load.state==='loading'&&window.AeonCoverStore.cdnMode?.())
+      window.AeonCoverStore.setPriority?.(load.titleId,img,load.quality,load.visible?'high':'low');
     if(img.complete&&img.naturalWidth)img.onload();
     else if(load.near&&['waiting','failed'].includes(load.state))load.start();
   }
   function pruneCoverLoads() {
     for (const [img, load] of coverLoads) {
       if (!img.isConnected) {
-        load.stop();load.ticket++;load.observer?.unobserve(img);if(load.state!=='loaded')load.state='waiting';coverLoads.delete(img);
+        load.suspend();load.observer?.unobserve(img);load.visibleObserver?.unobserve(img);coverLoads.delete(img);
       }
     }
     for (const [surface, observer] of surfaceCoverObservers) if (!surface.isConnected) {observer.disconnect();surfaceCoverObservers.delete(surface);}
+    for (const [surface, observer] of surfaceVisibleCoverObservers) if (!surface.isConnected) {observer.disconnect();surfaceVisibleCoverObservers.delete(surface);}
   }
   let lastCoverRecovery = -Infinity;
   function recoverCovers() {
@@ -303,6 +336,7 @@
       if (!load.near) continue;
       if (['failed', 'fallback', 'waiting'].includes(load.state) ||
           (load.state === 'loading' && performance.now() - load.started > 30000)) {
+        if(load.state==='loading')load.suspend();
         load.round = 0; load.start();
       }
     }
@@ -413,8 +447,13 @@
     img.style.opacity='0';
     if(window.AeonCoverStore.cdnMode?.())window.AeonCoverStore.register(title);
     const load = {
-      titleId:title.id,state:'waiting',near:false,round:0,timer:null,started:0,ticket:0,
+      titleId:title.id,state:'waiting',near:false,visible:false,round:0,timer:null,started:0,ticket:0,
       stop(){clearTimeout(this.timer);this.timer=null;},
+      release(){window.AeonCoverStore.release?.(title.id,img,this.quality);},
+      suspend(){
+        this.stop();this.ticket++;this.release();
+        if(this.state!=='loaded'){this.state='waiting';img.dataset.coverState='waiting';}
+      },
       start(knownUrl){
         this.stop();
         if(!img.isConnected||(!this.near&&!knownUrl)){this.state='waiting';return;}
@@ -425,7 +464,8 @@
         if(cdnMode)img.dataset.coverQuality=String(this.quality);
         const warm=!cdnMode&&starting&&startupCover(img,title,starting);
         if(starting&&!warm&&!cdnMode){this.state='waiting';return;}
-        const priority=cdnMode?(coverIsVisible(img)?'high':'low'):'auto';
+        this.visible=coverIsVisible(img);
+        const priority=cdnMode?(this.visible?'high':'low'):'auto';
         if(warm){knownUrl=warm;img.fetchPriority='low';}
         else img.fetchPriority=priority;
         const ticket=++this.ticket;this.state='loading';this.started=performance.now();img.dataset.coverState='loading';
@@ -449,10 +489,13 @@
         }).catch(error=>{if(ticket===this.ticket&&img.isConnected)this.failed(error);});
       },
       failed(error){
-        this.stop();this.state='failed';img.dataset.coverState='failed';
+        this.stop();this.release();this.state='failed';img.dataset.coverState='failed';
         img.parentElement?.classList.remove('cover-source-unavailable');
-        if(!error?.permanent&&this.round<2&&this.near&&document.visibilityState!=='hidden'&&navigator.onLine!==false){
-          this.timer=setTimeout(()=>this.start(),[1100,2000][this.round++]);
+        if(!error?.permanent&&this.near&&(this.visible||this.round<2)&&document.visibilityState!=='hidden'&&navigator.onLine!==false){
+          const delays=[1100,2000];
+          this.timer=setTimeout(()=>{
+            if(this.near&&(coverIsVisible(img)||this.round<=2))this.start();
+          },delays[Math.min(this.round++,delays.length-1)]);
         }
       }
     };
@@ -463,7 +506,7 @@
       if(!mangaBakaDefault&&!window.AeonCoverStore.standard(img.naturalWidth,img.naturalHeight)){img.onerror();return;}
       img.parentElement?.classList.remove('cover-source-unavailable');
       window.AeonCoverStore.remember(title.id,source,load.quality);
-      load.stop();load.state='loaded';img.dataset.coverState='loaded';img.dataset.coverPaint='ready';img.style.opacity='1';
+      load.stop();load.release();load.state='loaded';img.dataset.coverState='loaded';img.dataset.coverPaint='ready';img.style.opacity='1';
       if(img.closest('.poster')){img.dataset.accentTitleId=String(title.id);accentObserver.observe(img);}
     };
     img.onerror=()=>{

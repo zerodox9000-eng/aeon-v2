@@ -6,7 +6,7 @@
   const warmRequests=new Map();
   const standard=(width,height)=>width>=160&&height>=216;
   const sourceTimeout=12000;
-  const hedgeDelay=1000, maxNetworkLoads=8, maxCachedCovers=600;
+  const hedgeDelay=1000, maxBackgroundLoads=4, maxCachedCovers=600, cacheWait=250;
   // Hard failures cool down; transient failures get a short retry delay.
   const failedSourceCooldown=12500;
   const cdnMode=()=>window.AEON_CDN_COVERS_MODE===true;
@@ -104,13 +104,13 @@
         // several duplicate upstream aliases.
         sources=[...normalized.slice(0,2),defaultSource,...normalized.slice(2)];
       }
-      session={id:title.id,density,base,defaultSource,good:null,bad:new Map(),retryAt:0,sources:[...new Set(sources.filter(Boolean).map(value=>new URL(value,location.href).href))]};
+      session={id:title.id,density,base,defaultSource,good:null,bad:new Map(),retryAt:0,clients:new Map(),priority:'low',sources:[...new Set(sources.filter(Boolean).map(value=>new URL(value,location.href).href))]};
       sessions.set(key,session);
     }
     return session;
   }
   const coverAssets=new Map(), objectSources=new Map(), networkQueue=[];
-  let networkActive=0, cachedWrites=0, cachePromise;
+  let networkActive=0, cachedWrites=0, cachePromise, networkCooldown=0, networkWake;
   const openCache=()=>cachePromise ||= Promise.resolve().then(()=>globalThis.caches?.open('aeon-v2-cover-images-v1')).catch(()=>null);
   function sourceFor(value){return objectSources.get(value)||value||null;}
   function selectAsset(source,blob,width,height){
@@ -155,18 +155,37 @@
       }
     }catch{} // A full/disabled browser cache must not block a good cover.
   }
+  function cancelled(){return new DOMException('Cover request cancelled','AbortError');}
+  function refreshPriority(session,dispatch=true){
+    for(const image of session.clients.keys())if(!image.isConnected)session.clients.delete(image);
+    session.priority=session.directPriority==='high'||[...session.clients.values()].includes('high')?'high':'low';
+    if(dispatch)pumpNetwork();
+  }
+  function retireIfUnused(session){
+    if(!session.clients.size&&!session.warming&&!session.directPriority){
+      session.pendingController?.abort();
+    }
+  }
   function pumpNetwork(){
-    while(networkActive<maxNetworkLoads&&networkQueue.length){
+    clearTimeout(networkWake);networkWake=null;
+    // A server throttle applies to new CDN work, not cached images.
+    if(networkCooldown>Date.now()){
+      if(networkQueue.length)networkWake=setTimeout(pumpNetwork,networkCooldown-Date.now());
+      return;
+    }
+    while(networkQueue.length){
       const high=networkQueue.findIndex(job=>job.session.priority==='high');
-      // Reserve half the slots for newly visible images.
-      if(high<0&&networkActive>=Math.ceil(maxNetworkLoads/2))return;
+      // The browser schedules visible fetches directly. Only speculative
+      // work is capped, so an old scroll or rotation cannot block new covers.
+      if(high<0&&networkActive>=maxBackgroundLoads)return;
       const job=networkQueue.splice(high<0?0:high,1)[0];
-      if(job.signal.aborted){job.reject(new DOMException('Cancelled','AbortError'));continue;}
+      job.signal.removeEventListener('abort',job.onAbort);
+      if(job.signal.aborted){job.reject(cancelled());continue;}
       networkActive++;
       void job.run().then(job.resolve,job.reject).finally(()=>{networkActive--;pumpNetwork();});
     }
   }
-  function queuedFetch(session,source,signal){
+  function queuedFetch(session,source,signal,onStart){
     return new Promise((resolve,reject)=>{
       const run=async()=>{
         const controller=new AbortController();
@@ -174,41 +193,69 @@
         signal.addEventListener('abort',abort,{once:true});
         if(signal.aborted)controller.abort();
         const timer=setTimeout(()=>controller.abort(),sourceTimeout);
+        onStart?.();
         try{
           const response=await fetch(source,{signal:controller.signal,mode:'cors',cache:'default',priority:session.priority});
+          if(response.status===429){
+            const retry=response.headers?.get('Retry-After');
+            const seconds=retry&&Number(retry),date=retry&&Date.parse(retry);
+            const delay=Number.isFinite(seconds)&&seconds>0?seconds*1000:Number.isFinite(date)?Math.max(1000,date-Date.now()):10000;
+            networkCooldown=Math.max(networkCooldown,Date.now()+delay);
+          }
           if(!response.ok)throw Object.assign(Error('Cover HTTP '+response.status),{permanent:[404,410].includes(response.status)});
-          const blob=await response.blob(),asset=await decodeCover(source,blob);
+          const blob=await response.blob();
+          if(controller.signal.aborted)throw cancelled();
+          const asset=await decodeCover(source,blob);
           if(!validAsset(asset,session))throw Object.assign(Error('Invalid cover dimensions'),{permanent:true});
           if(!controller.signal.aborted)void persistAsset(source,blob);
           return asset;
         }finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
       };
-      networkQueue.push({session,run,signal,resolve,reject});pumpNetwork();
+      const job={session,run,signal,resolve,reject,onAbort:null};
+      job.onAbort=()=>{
+        const index=networkQueue.indexOf(job);
+        if(index>=0){networkQueue.splice(index,1);reject(cancelled());pumpNetwork();}
+      };
+      if(signal.aborted){reject(cancelled());return;}
+      signal.addEventListener('abort',job.onAbort,{once:true});
+      networkQueue.push(job);pumpNetwork();
     });
   }
-  async function resolveCDNCover(title,session){
-    // Check the actual image cache before starting CDN work. A successful
-    // lower-density fallback is also reused instead of downloading again.
+  async function resolveCDNCover(title,session,signal){
     const ordered=session.good?[session.good,...session.sources.filter(source=>source!==session.good)]:session.sources;
+    if(signal.aborted)throw cancelled();
+    // Reuse decoded memory first. A slow disk lookup must not hold visible
+    // network dispatch indefinitely; successful cache entries are retained.
     for(const source of ordered){
-      const asset=await localAsset(source);
+      const asset=coverAssets.get(source);
       if(asset&&validAsset(asset,session)){remember(title.id,source,session.density);return asset.url;}
     }
+    let cacheTimer;
+    const cached=await Promise.race([
+      (async()=>{for(const source of ordered){
+        if(signal.aborted)return null;
+        const asset=await localAsset(source);
+        if(asset&&validAsset(asset,session))return asset;
+      }return null;})(),
+      new Promise(resolve=>{cacheTimer=setTimeout(()=>resolve(null),cacheWait);})
+    ]).finally(()=>clearTimeout(cacheTimer));
+    if(signal.aborted)throw cancelled();
+    if(cached){remember(title.id,cached.source,session.density);return cached.url;}
     if(!ordered.length)throw Object.assign(Error('No cover source'),{permanent:true});
     const candidates=ordered.filter(source=>!session.bad.has(source)||session.bad.get(source)<=Date.now());
-    // A recent transient failure is not proof an image is unavailable.
     if(!candidates.length)throw Error('Cover retry pending');
     return new Promise((resolve,reject)=>{
       let cursor=0,active=0,settled=false,timer,transient=false;
       const controllers=new Set();
+      const abandon=()=>finish(cancelled());
       function finish(error,asset){
-        if(settled)return;settled=true;clearTimeout(timer);
+        if(settled)return;settled=true;clearTimeout(timer);signal.removeEventListener('abort',abandon);
         for(const controller of controllers)controller.abort();
         if(asset){remember(title.id,asset.source,session.density);resolve(asset.url);}
         else reject(error);
       }
       function start(){
-        if(settled)return;
+        if(settled||signal.aborted)return;
         if(cursor>=candidates.length){
           if(!active)finish(Object.assign(Error('Cover sources exhausted'),{permanent:!transient}));
           return;
@@ -216,7 +263,9 @@
         if(active>=2)return;
         const source=candidates[cursor++],controller=new AbortController();
         controllers.add(controller);active++;
-        queuedFetch(session,source,controller.signal).then(asset=>{
+        // Start the one-second race when the actual network attempt starts,
+        // not while a background request is still waiting in the queue.
+        queuedFetch(session,source,controller.signal,schedule).then(asset=>{
           if(!settled)finish(null,asset);
         },error=>{
           if(settled)return;
@@ -225,21 +274,29 @@
           if(session.good===source)session.good=null;
         }).finally(()=>{
           controllers.delete(controller);active--;
-          if(!settled){clearTimeout(timer);start();schedule();}
+          if(!settled){clearTimeout(timer);start();}
         });
-        schedule();
       }
       function schedule(){
         clearTimeout(timer);
         if(!settled&&active<2&&cursor<candidates.length)timer=setTimeout(start,hedgeDelay);
       }
+      signal.addEventListener('abort',abandon,{once:true});
+      if(signal.aborted){abandon();return;}
       start();
     });
   }
-  function loadCDN(title,session,priority){
-    if(priority==='high')session.priority='high';
-    else session.priority ||= 'low';
-    if(!session.pending)session.pending=resolveCDNCover(title,session).finally(()=>{session.pending=null;});
+  function loadCDN(title,session){
+    refreshPriority(session);
+    if(!session.pending||session.pendingController?.signal.aborted){
+      const controller=new AbortController();
+      session.pendingController=controller;
+      const pending=resolveCDNCover(title,session,controller.signal).finally(()=>{
+        // An aborted operation may overlap a fresh visible request.
+        if(session.pending===pending){session.pending=null;session.pendingController=null;session.directPriority=null;session.warming=false;refreshPriority(session);}
+      });
+      session.pending=pending;
+    }
     return session.pending;
   }
   function nextCandidate(session){
@@ -292,14 +349,29 @@
   window.AeonCoverStore={
     load(title,image,density,priority='low'){
       const session=getSession(title,image,density);
-      if(cdnMode())return loadCDN(title,session,priority);
+      if(cdnMode()){
+        if(image)session.clients.set(image,priority);else session.directPriority=priority;
+        return loadCDN(title,session);
+      }
       const url=nextCandidate(session);
       return url?Promise.resolve(url):Promise.reject(Error('Cover load failed'));
     },
     warm(title,density=2,priority='low'){
       if(!title)return Promise.resolve(false);
       const session=getSession(title,null,density);
-      return cdnMode()?loadCDN(title,session,priority).then(()=>true,()=>false):warmSession(title,session,priority);
+      if(!cdnMode())return warmSession(title,session,priority);
+      session.warming=true;return loadCDN(title,session).then(()=>true,()=>false);
+    },
+    // Called by the exact viewport observer, including for already queued
+    // requests. Loaded/cached bytes are never deleted by these operations.
+    setPriority(id,image,density,priority){
+      const session=sessions.get(keyFor(id,density||2));
+      if(!session||!session.clients.has(image))return;
+      session.clients.set(image,priority);refreshPriority(session);
+    },
+    release(id,image,density){
+      const session=sessions.get(keyFor(id,density||2));if(!session)return;
+      session.clients.delete(image);refreshPriority(session,false);retireIfUnused(session);pumpNetwork();
     },
     register(title){knownTitles.set(title.id,title);},
     isDefaultFallback(id,value,density){
